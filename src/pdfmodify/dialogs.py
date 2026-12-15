@@ -1,0 +1,528 @@
+"""对话框：打开密码、保存（含两行明文密钥）、拼版模板选择。"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
+                               QRadioButton, QSpinBox, QVBoxLayout)
+
+from . import pdfcore
+from .paths import native_path
+from .templates import (UNNAMED, NupTemplate, PAPER_SIZES, ORDER_LABELS, default_templates,
+                        save_templates, templates_path, unique_id, unique_name)
+
+
+class PasswordDialog(QDialog):
+    """打开加密 PDF 时输入密码。"""
+
+    def __init__(self, filename: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("需要密码")
+        self.setMinimumWidth(420)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        title = QLabel("这个 PDF 设置了打开密码")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        name = QLabel(filename)
+        name.setObjectName("hint")
+        name.setWordWrap(True)
+        layout.addWidget(name)
+
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("请输入打开密码")
+        self.edit.setEchoMode(QLineEdit.Normal)
+        layout.addWidget(self.edit)
+
+        self.error = QLabel("")
+        self.error.setStyleSheet("color:#E5484D;")
+        layout.addWidget(self.error)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.edit.returnPressed.connect(self.accept)
+
+    def password(self) -> str:
+        return self.edit.text()
+
+
+@dataclass
+class SaveRequest:
+    path: str
+    options: pdfcore.SaveOptions
+
+
+class SaveDialog(QDialog):
+    """保存/导出：目标路径 + 打开密钥 + 编辑密钥（都是明文两行）。"""
+
+    def __init__(self, default_path: str, page_count: int, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("保存 PDF")
+        self.setMinimumWidth(560)
+        self._options = pdfcore.SaveOptions()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        title = QLabel(f"另存为新的 PDF（{page_count} 页）")
+        title.setObjectName("title")
+        layout.addWidget(title)
+
+        row = QHBoxLayout()
+        self.path_edit = QLineEdit(native_path(default_path))
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(self.path_edit, 1)
+        row.addWidget(browse)
+        layout.addLayout(row)
+
+        group = QGroupBox("加密（留空 = 不加密）")
+        form = QFormLayout(group)
+        form.setLabelAlignment(Qt.AlignLeft)
+        form.setSpacing(9)
+
+        self.user_edit = QLineEdit()
+        self.user_edit.setPlaceholderText("打开文件时需要输入的密钥，留空则直接打开")
+        self.user_edit.setEchoMode(QLineEdit.Normal)
+        form.addRow("打开密钥", self.user_edit)
+
+        self.owner_edit = QLineEdit()
+        self.owner_edit.setPlaceholderText("用于限制权限（编辑/复制/打印），留空则自动生成随机密钥")
+        self.owner_edit.setEchoMode(QLineEdit.Normal)
+        form.addRow("编辑密钥", self.owner_edit)
+        layout.addWidget(group)
+
+        perms = QHBoxLayout()
+        self.forbid_modify = QCheckBox("禁止修改")
+        self.forbid_copy = QCheckBox("禁止复制")
+        self.forbid_print = QCheckBox("禁止打印")
+        self.forbid_modify.setChecked(True)
+        for box in (self.forbid_modify, self.forbid_copy, self.forbid_print):
+            perms.addWidget(box)
+        perms.addStretch(1)
+        layout.addLayout(perms)
+
+        hint = QLabel("提示：只填一个密钥时，程序会自动补一个随机编辑密钥，"
+                      "这样权限限制才真正生效（否则 PDF 规范会忽略权限位）。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Save).setObjectName("primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse(self) -> None:
+        # QFileDialog 在 Windows 上返回的是 / 分隔，落到输入框里一律换回 \。
+        path, _ = QFileDialog.getSaveFileName(self, "保存 PDF",
+                                              native_path(self.path_edit.text()),
+                                              "PDF 文件 (*.pdf)")
+        if path:
+            if not path.lower().endswith(".pdf"):
+                path += ".pdf"
+            self.path_edit.setText(native_path(path))
+
+    def request(self) -> SaveRequest:
+        options = pdfcore.SaveOptions(
+            user_pw=self.user_edit.text().strip(),
+            owner_pw=self.owner_edit.text().strip(),
+            forbid_modify=self.forbid_modify.isChecked(),
+            forbid_copy=self.forbid_copy.isChecked(),
+            forbid_print=self.forbid_print.isChecked(),
+        )
+        # 手输的路径也统一成原生分隔符（Windows 下不允许 / 出现在显示与保存里）
+        return SaveRequest(native_path(self.path_edit.text().strip()), options)
+
+    def accept(self) -> None:  # noqa: D102
+        if not self.path_edit.text().strip():
+            self.path_edit.setFocus()
+            return
+        super().accept()
+
+
+class NupDialog(QDialog):
+    """拼版（N-up）：选模板 → 参数自动回填 → 可直接改了保存回模板或另存新模板。"""
+
+    def __init__(self, templates: list[NupTemplate], selected: int, total: int,
+                 parent=None, templates_path_override: str | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("拼版（多页合并到一页）")
+        self.setMinimumWidth(660)
+        self._templates = [t.sanitized() for t in templates] or default_templates()
+        self._selected = selected
+        self._total = total
+        self._path = templates_path_override or templates_path()
+        self._loading = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(11)
+
+        title = QLabel("把多页缩小后排到一张纸上")
+        title.setObjectName("title")
+        layout.addWidget(title)
+
+        # ---- 模板选择 + 模板操作 ----
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("模板"))
+        self.combo = QComboBox()
+        self.combo.setMinimumWidth(240)
+        self.combo.currentIndexChanged.connect(self._on_template_changed)
+        top.addWidget(self.combo, 1)
+        self.btn_save = QPushButton("保存到模板")
+        self.btn_save.setToolTip("把下面改过的参数写回当前选中的模板")
+        self.btn_save.clicked.connect(self._save_current)
+        top.addWidget(self.btn_save)
+        self.btn_save_as = QPushButton("另存为新模板…")
+        self.btn_save_as.setToolTip("用当前参数新建一个模板，默认名字是“未命名”")
+        self.btn_save_as.clicked.connect(self._save_as_new)
+        top.addWidget(self.btn_save_as)
+        layout.addLayout(top)
+
+        # ---- 参数区（两列，选中模板时自动回填）----
+        params = QGroupBox("模板参数")
+        cols = QHBoxLayout(params)
+        cols.setSpacing(18)
+        left = QFormLayout()
+        left.setSpacing(7)
+        right = QFormLayout()
+        right.setSpacing(7)
+
+        self.edit_name = QLineEdit()
+        self.edit_name.setPlaceholderText("模板名字")
+        self.edit_name.setMaximumWidth(230)
+        self.edit_name.textChanged.connect(self._refresh)
+        left.addRow("名称", self.edit_name)
+
+        self.cmb_paper = QComboBox()
+        for name in list(PAPER_SIZES) + ["Custom"]:
+            self.cmb_paper.addItem(name)
+        self.cmb_paper.currentTextChanged.connect(self._refresh)
+        left.addRow("纸张", self.cmb_paper)
+
+        self.cmb_orientation = QComboBox()
+        self.cmb_orientation.addItem("横向", "landscape")
+        self.cmb_orientation.addItem("纵向", "portrait")
+        self.cmb_orientation.currentIndexChanged.connect(self._refresh)
+        left.addRow("方向", self.cmb_orientation)
+
+        self.spin_margin = QDoubleSpinBox()
+        self.spin_margin.setRange(0.0, 60.0)
+        self.spin_margin.setSingleStep(1.0)
+        self.spin_margin.setDecimals(1)
+        self.spin_margin.setSuffix(" mm")
+        self.spin_margin.setFixedWidth(140)
+        self.spin_margin.valueChanged.connect(self._refresh)
+        left.addRow("外边距", self.spin_margin)
+
+        custom_row = QHBoxLayout()
+        custom_row.setSpacing(6)
+        self.spin_w = QDoubleSpinBox()
+        self.spin_w.setRange(20.0, 2000.0)
+        self.spin_w.setDecimals(1)
+        self.spin_w.setSuffix(" mm")
+        self.spin_w.setFixedWidth(120)
+        self.spin_w.valueChanged.connect(self._refresh)
+        self.spin_h = QDoubleSpinBox()
+        self.spin_h.setRange(20.0, 2000.0)
+        self.spin_h.setDecimals(1)
+        self.spin_h.setSuffix(" mm")
+        self.spin_h.setFixedWidth(120)
+        self.spin_h.valueChanged.connect(self._refresh)
+        custom_row.addWidget(self.spin_w)
+        custom_row.addWidget(QLabel("×"))
+        custom_row.addWidget(self.spin_h)
+        custom_row.addStretch(1)
+        self.custom_row_widgets = [self.spin_w, self.spin_h]
+        left.addRow("自定义尺寸", custom_row)
+        self._left_form = left
+        self._custom_row_index = left.rowCount() - 1
+
+        self.spin_cols = QSpinBox()
+        self.spin_cols.setRange(1, 12)
+        self.spin_cols.setFixedWidth(80)
+        self.spin_cols.valueChanged.connect(self._refresh)
+        right.addRow("列数", self.spin_cols)
+
+        self.spin_rows = QSpinBox()
+        self.spin_rows.setRange(1, 12)
+        self.spin_rows.setFixedWidth(80)
+        self.spin_rows.valueChanged.connect(self._refresh)
+        right.addRow("行数", self.spin_rows)
+
+        gap_row = QHBoxLayout()
+        gap_row.setSpacing(6)
+        self.spin_gap_x = QDoubleSpinBox()
+        self.spin_gap_x.setRange(0.0, 60.0)
+        self.spin_gap_x.setSingleStep(1.0)
+        self.spin_gap_x.setDecimals(1)
+        self.spin_gap_x.setSuffix(" mm")
+        self.spin_gap_x.setFixedWidth(100)
+        self.spin_gap_x.valueChanged.connect(self._refresh)
+        self.spin_gap_y = QDoubleSpinBox()
+        self.spin_gap_y.setRange(0.0, 60.0)
+        self.spin_gap_y.setSingleStep(1.0)
+        self.spin_gap_y.setDecimals(1)
+        self.spin_gap_y.setSuffix(" mm")
+        self.spin_gap_y.setFixedWidth(100)
+        self.spin_gap_y.valueChanged.connect(self._refresh)
+        gap_row.addWidget(QLabel("横"))
+        gap_row.addWidget(self.spin_gap_x)
+        gap_row.addWidget(QLabel("纵"))
+        gap_row.addWidget(self.spin_gap_y)
+        right.addRow("格子间距", gap_row)
+
+        self.cmb_order = QComboBox()
+        for key, text in ORDER_LABELS.items():
+            self.cmb_order.addItem(text, key)
+        self.cmb_order.currentIndexChanged.connect(self._refresh)
+        right.addRow("填充顺序", self.cmb_order)
+
+        cols.addLayout(left, 1)
+        cols.addLayout(right, 1)
+        layout.addWidget(params)
+
+        flags = QHBoxLayout()
+        self.chk_rotate = QCheckBox("自动旋转以填满格子")
+        self.chk_rotate.toggled.connect(self._refresh)
+        self.chk_border = QCheckBox("画格子边框")
+        self.chk_border.toggled.connect(self._refresh)
+        flags.addWidget(self.chk_rotate)
+        flags.addWidget(self.chk_border)
+        flags.addStretch(1)
+        btn_revert = QPushButton("还原")
+        btn_revert.setToolTip("放弃改动，回到所选模板保存时的参数")
+        btn_revert.clicked.connect(self._revert)
+        flags.addWidget(btn_revert)
+        btn_json = QPushButton("打开模板文件…")
+        btn_json.setToolTip("用记事本打开 config/templates.json")
+        btn_json.clicked.connect(self._open_templates)
+        flags.addWidget(btn_json)
+        layout.addLayout(flags)
+
+        self.summary = QLabel("")
+        self.summary.setObjectName("hint")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        self.status = QLabel("")
+        self.status.setObjectName("hint")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        # ---- 拼哪些页 / 结果怎么放 ----
+        scope_row = QHBoxLayout()
+        scope = QGroupBox("拼哪些页")
+        scope_layout = QVBoxLayout(scope)
+        self.radio_selected = QRadioButton(f"选中的 {selected} 页")
+        self.radio_all = QRadioButton(f"全部 {total} 页")
+        if selected <= 0:
+            self.radio_selected.setEnabled(False)
+            self.radio_all.setChecked(True)
+        else:
+            self.radio_selected.setChecked(True)
+        self.radio_selected.toggled.connect(self._refresh)
+        scope_layout.addWidget(self.radio_selected)
+        scope_layout.addWidget(self.radio_all)
+        scope_row.addWidget(scope, 1)
+
+        output = QGroupBox("结果怎么放")
+        out_layout = QVBoxLayout(output)
+        self.radio_replace = QRadioButton("在当前位置替换原页（推荐）")
+        self.radio_file = QRadioButton("单独另存为新 PDF 文件")
+        self.radio_replace.setChecked(True)
+        self.radio_replace.toggled.connect(self._refresh)
+        out_layout.addWidget(self.radio_replace)
+        out_layout.addWidget(self.radio_file)
+        scope_row.addWidget(output, 1)
+        layout.addLayout(scope_row)
+
+        self.result_label = QLabel("")
+        self.result_label.setObjectName("hint")
+        layout.addWidget(self.result_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("开始拼版")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._reload_combo()
+        self._refresh()
+
+    # ---- 模板列表 ----
+    def _reload_combo(self, select_id: str | None = None) -> None:
+        self._loading = True
+        self.combo.clear()
+        for tpl in self._templates:
+            self.combo.addItem(tpl.label(), tpl.id)
+        index = 0
+        if select_id:
+            for i, tpl in enumerate(self._templates):
+                if tpl.id == select_id:
+                    index = i
+                    break
+        self.combo.setCurrentIndex(index)
+        self._loading = False
+        self._fill_form(self._templates[index])
+
+    def _current_index(self) -> int:
+        return max(0, min(len(self._templates) - 1, self.combo.currentIndex()))
+
+    def _on_template_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        self._fill_form(self._templates[self._current_index()])
+        self.status.setText("")
+
+    def _fill_form(self, tpl: NupTemplate) -> None:
+        """选中模板 → 参数全部回填。"""
+        self._loading = True
+        self.edit_name.setText(tpl.name)
+        paper = "Custom" if str(tpl.paper).lower() == "custom" else tpl.paper
+        self.cmb_paper.setCurrentText(paper)
+        self.cmb_orientation.setCurrentIndex(0 if tpl.orientation == "landscape" else 1)
+        self.spin_cols.setValue(int(tpl.cols))
+        self.spin_rows.setValue(int(tpl.rows))
+        self.spin_margin.setValue(float(tpl.margin_mm))
+        self.spin_gap_x.setValue(float(tpl.gap_x_mm))
+        self.spin_gap_y.setValue(float(tpl.gap_y_mm))
+        self.spin_w.setValue(float(tpl.width_mm))
+        self.spin_h.setValue(float(tpl.height_mm))
+        order_index = max(0, self.cmb_order.findData(tpl.order))
+        self.cmb_order.setCurrentIndex(order_index)
+        self.chk_rotate.setChecked(bool(tpl.auto_rotate))
+        self.chk_border.setChecked(bool(tpl.draw_border))
+        self._loading = False
+        self._refresh()
+
+    def edited_template(self) -> NupTemplate:
+        """把界面上的参数读成一个模板对象（id 用当前选中模板的 id）。"""
+        base = self._templates[self._current_index()]
+        paper = self.cmb_paper.currentText()
+        tpl = NupTemplate(
+            id=base.id,
+            name=self.edit_name.text().strip() or base.name or UNNAMED,
+            paper=paper,
+            orientation=self.cmb_orientation.currentData(),
+            cols=self.spin_cols.value(),
+            rows=self.spin_rows.value(),
+            margin_mm=self.spin_margin.value(),
+            gap_x_mm=self.spin_gap_x.value(),
+            gap_y_mm=self.spin_gap_y.value(),
+            fit=base.fit,
+            order=self.cmb_order.currentData() or "row_major",
+            draw_border=self.chk_border.isChecked(),
+            auto_rotate=self.chk_rotate.isChecked(),
+            width_mm=self.spin_w.value(),
+            height_mm=self.spin_h.value(),
+        )
+        return tpl.sanitized()
+
+    # 兼容旧调用
+    def template(self) -> NupTemplate:
+        return self.edited_template()
+
+    def _is_modified(self) -> bool:
+        return self.edited_template() != self._templates[self._current_index()].sanitized()
+
+    # ---- 保存 ----
+    def _persist(self) -> bool:
+        ok = save_templates(self._templates, self._path)
+        if not ok:
+            self.status.setText("保存失败：无法写入模板文件")
+        return ok
+
+    def _save_current(self) -> None:
+        index = self._current_index()
+        tpl = self.edited_template()
+        # 改了名字要保证不重名
+        tpl.name = unique_name(tpl.name, self._templates, skip_id=tpl.id)
+        self._templates[index] = tpl
+        if not self._persist():
+            return
+        self._reload_combo(select_id=tpl.id)
+        self.status.setText(f"已保存到模板「{tpl.name}」")
+
+    def _ask_new_name(self, suggested: str) -> tuple[str, bool]:
+        """问新模板名字（单独拎出来，方便自检脚本替换掉弹窗）。"""
+        return QInputDialog.getText(self, "另存为新模板", "新模板的名字：",
+                                    QLineEdit.Normal, suggested)
+
+    def _save_as_new(self) -> None:
+        name, ok = self._ask_new_name(UNNAMED)
+        if not ok:
+            return
+        base = self.edited_template()
+        base.name = unique_name(name, self._templates)
+        base.id = unique_id(base.name, self._templates)
+        self._templates.append(base)
+        if not self._persist():
+            self._templates.pop()
+            return
+        self._reload_combo(select_id=base.id)
+        self.status.setText(f"已另存为新模板「{base.name}」")
+
+    def _revert(self) -> None:
+        self._fill_form(self._templates[self._current_index()])
+        self.status.setText("已还原为模板保存时的参数")
+
+    # ---- 状态 ----
+    def use_selected(self) -> bool:
+        return self.radio_selected.isChecked() and self.radio_selected.isEnabled()
+
+    def replace_in_place(self) -> bool:
+        return self.radio_replace.isChecked()
+
+    def auto_rotate(self) -> bool:
+        return self.chk_rotate.isChecked()
+
+    def _refresh(self) -> None:
+        if self._loading:
+            return
+        tpl = self.edited_template()
+        self.summary.setText(tpl.summary())
+        is_custom = str(tpl.paper).lower() == "custom"
+        for widget in self.custom_row_widgets:
+            widget.setEnabled(is_custom)
+        self._left_form.setRowVisible(self._custom_row_index, is_custom)
+        count = self._selected if self.use_selected() else self._total
+        capacity = tpl.capacity
+        sheets = (count + capacity - 1) // capacity if count else 0
+        modified = "" if not self._is_modified() else "　·　参数已改动（可保存到模板）"
+        self.result_label.setText(
+            f"{count} 页 → 每张 {capacity} 页 → 共 {sheets} 张拼版页"
+            + ("" if self.replace_in_place() else "（另存为新文件）") + modified)
+        self.btn_save.setEnabled(self._is_modified())
+
+    def _open_templates(self) -> None:
+        try:
+            if not os.path.isfile(self._path):
+                save_templates(self._templates, self._path)
+            if sys.platform.startswith("win"):
+                os.startfile(self._path)  # noqa: S606
+            else:
+                subprocess.Popen(["xdg-open", self._path])  # noqa: S603,S607
+        except OSError:
+            pass

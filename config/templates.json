@@ -1,0 +1,22 @@
+{
+  "version": 3,
+  "templates": [
+    {
+      "id": "invoice_2x2",
+      "name": "发票 2×2",
+      "paper": "A4",
+      "orientation": "landscape",
+      "cols": 2,
+      "rows": 2,
+      "margin_mm": 8.0,
+      "gap_x_mm": 5.0,
+      "gap_y_mm": 5.0,
+      "fit": "contain",
+      "order": "row_major",
+      "draw_border": false,
+      "auto_rotate": true,
+      "width_mm": 210.0,
+      "height_mm": 297.0
+    }
+  ]
+}

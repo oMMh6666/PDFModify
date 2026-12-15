@@ -1,0 +1,284 @@
+"""打包脚本：PyInstaller 目录版 + 单文件版，自动生成图标、配置目录、使用说明。
+
+用法：
+    .venv\\Scripts\\python.exe build.py            # 打包两个版本
+    .venv\\Scripts\\python.exe build.py --onedir   # 只打目录版
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(ROOT, "src")
+ASSETS = os.path.join(ROOT, "assets")
+BUILD = os.path.join(ROOT, "build_out")
+DIST = os.path.join(ROOT, "dist")
+DELIVERY = os.path.join(ROOT, "delivery")
+ICON = os.path.join(ASSETS, "app.ico")
+PY = sys.executable
+
+EXCLUDES = [
+    "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickWidgets", "PySide6.QtQuick3D",
+    "PySide6.QtNetwork", "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtDBus",
+    "PySide6.QtSvg", "PySide6.QtXml", "PySide6.QtConcurrent", "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets", "PySide6.QtMultimedia", "PySide6.QtWebEngineCore",
+    "tkinter", "unittest", "pydoc_data", "test", "lib2to3", "xmlrpc", "pdb",
+    "PIL", "pillow",
+]
+
+README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
+=====================================================
+
+运行
+----
+双击 PDFModify.exe 即可。所有文件都在这个目录里，删掉目录就是卸载。
+  PDFModify.exe      主程序
+  _internal\\         程序依赖（目录版才有，别删）
+  config\\            配置文件（可以直接用记事本改）
+    templates.json   拼版模板
+    settings.json    主题、初始缩放等
+
+基本用法（所有操作都在中间的页面区里做）
+----------------------------------------
+1. 拖入一个或多个 PDF，按拖入顺序接在现有页后面。
+   已经打开文档时再拖入，页与页之间、第一页之前、最后一页之后都会出现一条
+   亮色竖线，把鼠标停在你想插入的位置松手，新页面就插在那儿。
+   同时打开了多个文档时，每页背面会带一圈浅色，同一个文档同一种颜色，
+   一眼就能看出哪些页来自哪个文件（只有一个文档时不染色）。
+   注意：菜单「打开」和 Ctrl+O 是"换一个文档"——会先关掉当前文档再打开新的；
+   要把别的文件并进来，直接拖进窗口。
+2. 浏览：
+   Ctrl + 鼠标滚轮 缩放；缩到能看见多页时，每页**页面外面的左上角**出现勾选框。
+   普通滚轮 上下滚屏；Shift + 滚轮 左右滚；按住鼠标中键拖动平移
+   （按住时鼠标会变成抓手，松开恢复）。
+   放大到很大时，看得见的那一块会按屏幕像素重新渲染，文字和线条不会糊
+   （图片本身分辨率不够的除外，那是原图就那么大）。
+3. 选择：点页面 = 只选它；Ctrl + 点 = 加减选；Shift + 点 = 连选；
+   空白处拖框 = 框选；勾选框 = 打勾选择。
+4. 排序：按住选中的页面往别处拖，页与页之间会出现一条亮色竖线，松手即插入。
+5. 旋转：Ctrl+R 右转 90°，Ctrl+Shift+R 左转 90°（对选中的所有页生效）。
+   旋转时已经画好的预览图会继续显示，不会闪成空白；标记密文模式下已经拉好的框
+   会跟着页面一起转（框里压住的内容不变）。
+6. 删除：Delete 键（Ctrl+Z 可撤销）。
+7. 标记密文（涂黑）：Ctrl+B 或双击页面进入。进入时保持你当前的缩放和滚动位置，
+   不会把视野跳走。
+   拖出一个框 → 框内拖动可移动、拖边角可缩放、Delete 删除选中框。
+   标密条上显示"已标 N 处"，点"应用涂黑"才真正写入。
+   涂黑是真删除：该区域的文字、图形、位图像素都会被抹掉，再盖上黑块，
+   复制文本或提取内容都拿不到原文。应用后可用 Ctrl+Z 撤销。
+8. 提取：选中若干页 → Ctrl+E，单独存成一个 PDF。
+9. 拼版：Ctrl+M，把多页缩小后排到一张纸上（模板在 config\\templates.json）。
+   选中一个模板，下面的参数会自动填好：纸张、方向、列数、行数、外边距、
+   格子间距、填充顺序、是否自动旋转。按需要改，改完可以：
+     · 「保存到模板」把参数写回当前模板，下次打开还是这套；
+     · 「另存为新模板…」存成一个新模板，名字默认就是"未命名"；
+     · 「还原」放弃改动，回到模板保存时的参数。
+   内置模板只有一个：发票 2×2，A4 横向（842×595pt），每张放 4 页。
+   默认"在当前位置替换原页"，也可以另存为新文件。
+10. 打印：Ctrl+P，弹出系统打印对话框；有选中页就打选中页，没选中打全部。每页按纸张比例居中适配，页面旋转一并保留。
+11. 保存：Ctrl+S，可同时设置"打开密钥"和"编辑密钥"（都是明文两行输入）。
+    只填打开密钥时，程序会自动补一个随机编辑密钥，权限限制才真正生效。
+12. 关闭当前文档：Ctrl+W 或「文件 → 关闭当前文档」，回到空白状态（程序不退出）。
+    有没导出的改动时会问"保存 / 丢弃 / 取消"。
+13. 窗口位置和大小会自动记住，下次打开回到上次的位置（最大化时也是最大化）。
+    第一次运行没有记录，窗口会居中。换了显示器导致原位置不在屏幕上时也退回居中，
+    不会把窗口扔到看不见的地方。
+
+快捷键
+------
+Ctrl+O 打开（替换当前文档）   Ctrl+W 关闭当前文档   Ctrl+P 打印   Ctrl+S 保存/导出
+Ctrl+E 提取选中页   Ctrl+M 拼版
+Ctrl+B 标记密文(涂黑)   Ctrl+R 右转   Ctrl+Shift+R 左转   Del 删除页
+Ctrl+Z 撤销      Ctrl+Y 重做         Ctrl+A 全选
+Ctrl+滚轮 缩放   Ctrl+0 适合整页     Ctrl+9 适合宽度     Ctrl+T 深浅色
+F5 重新渲染（某页显示不正常时用，会丢掉预览缓存重画）
+撤销 / 重做 只在「编辑」菜单里（Ctrl+Z / Ctrl+Y），工具栏上没有按钮，避免误点。
+
+拼版模板（config\\templates.json）
+---------------------------------
+每一个模板是一段 JSON，字段都可以直接改（每个模板都显式带纸张大小和方向）：
+  name        显示名称
+  paper       A3 / A4 / A5 / A6 / B5 / Letter / Legal / Custom（Custom 用 width_mm、height_mm）
+  orientation portrait（纵向）/ landscape（横向）
+  cols, rows  每张纸上放几列几行
+  margin_mm   四周外边距（毫米）
+  gap_x_mm    格子之间的横向间距（毫米）
+  gap_y_mm    格子之间的纵向间距（毫米）
+  order       row_major 横向填充 / col_major 纵向填充 / row_major_rtl / col_major_btt
+  draw_border 是否画格子边框（true/false）
+  auto_rotate 源页方向和格子不合时是否自动转 90° 填满（true/false）
+
+内置示例：发票 2×2，A4 横向，外边距 8mm，格间距 5mm
+  {"id":"invoice_2x2","name":"发票 2×2","paper":"A4","orientation":"landscape",
+   "cols":2,"rows":2,"margin_mm":8,"gap_x_mm":5,"gap_y_mm":5,
+   "fit":"contain","order":"row_major","draw_border":false,"auto_rotate":true}
+
+改完保存，重新打开"拼版"对话框即可生效。
+（也可以直接在拼版对话框里改参数，然后「保存到模板」或「另存为新模板」。）
+
+说明
+----
+- 只支持 Windows 10 / 11。
+- PDF 由 MuPDF 渲染与改写，扫描件、带旋转的页面、带打开密码的文件都能处理。
+- 打开带密码的 PDF 时会提示输入打开密码。
+"""
+
+
+def ensure_icon() -> None:
+    """准备图标：以 icon\\app_icon.png 锚点大图为源，生成 assets\\app.ico + 各尺寸 PNG。
+
+    重生成条件：ICO/分尺寸 PNG 缺失，或锚点图、make_icon.py 比已生成的东西新。
+    没有锚点图时退回老的矢量导出脚本（offscreen 字体库不加载，不能在那画字）。
+    """
+    os.makedirs(ASSETS, exist_ok=True)
+    anchor = os.path.join(ROOT, "icon", "app_icon.png")
+    maker = os.path.join(ROOT, "scripts", "make_icon.py")
+    if not os.path.isfile(anchor):
+        if not os.path.isfile(ICON):
+            subprocess.run([PY, os.path.join(ROOT, "scripts", "export_icon.py")], check=True)
+        return
+
+    frames = [os.path.join(ASSETS, f"app_icon_{s}.png")
+              for s in (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)]
+    stale = not os.path.isfile(ICON) or not all(os.path.isfile(f) for f in frames)
+    if not stale:
+        built = os.path.getmtime(ICON)
+        stale = max(os.path.getmtime(anchor), os.path.getmtime(maker)) > built
+    if stale:
+        print("图标：从 icon\\app_icon.png 重新生成 ICO")
+        subprocess.run([PY, maker], check=True)
+
+
+def build(onefile: bool) -> str:
+    name = "PDFModify" if not onefile else "PDFModify_single"
+    distpath = os.path.join(DIST, name)
+    workpath = os.path.join(BUILD, name)
+    cmd = [
+        PY, "-m", "PyInstaller",
+        "--noconfirm", "--clean", "--windowed", "--noupx",
+        "--name", "PDFModify",
+        "--icon", ICON,
+        "--version-file", os.path.join(ASSETS, "version_info.txt"),
+        "--distpath", distpath,
+        "--workpath", workpath,
+        "--specpath", workpath,
+        "--paths", SRC,
+        "--add-data", f"{ASSETS}{os.pathsep}assets",
+        "--onefile" if onefile else "--onedir",
+    ]
+    for module in EXCLUDES:
+        cmd += ["--exclude-module", module]
+    cmd.append(os.path.join(SRC, "main.py"))
+    print(" ".join(cmd))
+    started = time.time()
+    subprocess.run(cmd, check=True)
+    print(f"PyInstaller 完成，用时 {time.time() - started:.1f}s")
+    return distpath
+
+
+def stage_onedir(distpath: str, target: str) -> None:
+    if os.path.isdir(target):
+        shutil.rmtree(target, ignore_errors=True)
+    os.makedirs(target, exist_ok=True)
+    source = os.path.join(distpath, "PDFModify")
+    for item in os.listdir(source):
+        src = os.path.join(source, item)
+        dst = os.path.join(target, item)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+    trim_payload(target)
+    _write_extras(target)
+
+
+def stage_single(distpath: str, target: str) -> None:
+    if os.path.isdir(target):
+        shutil.rmtree(target, ignore_errors=True)
+    os.makedirs(target, exist_ok=True)
+    shutil.copy2(os.path.join(distpath, "PDFModify.exe"), os.path.join(target, "PDFModify.exe"))
+    _write_extras(target)
+
+
+def trim_payload(target: str) -> None:
+    """删掉用不到、只占体积和启动时间的东西。"""
+    internal = os.path.join(target, "_internal")
+    if not os.path.isdir(internal):
+        return
+    # Qt 自带翻译只留中文（其余语言用不到）
+    translations = os.path.join(internal, "PySide6", "translations")
+    if os.path.isdir(translations):
+        for name in os.listdir(translations):
+            if not (name.startswith("qt_zh") or name.startswith("qtbase_zh")):
+                path = os.path.join(translations, name)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+    # 软件 OpenGL 兜底（约 5MB），纯 QtWidgets 用不到
+    for junk in ("PySide6/opengl32sw.dll", "PySide6/d3dcompiler_47.dll"):
+        path = os.path.join(internal, *junk.split("/"))
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _write_extras(target: str) -> None:
+    report = os.path.join(target, "smoke_report.txt")
+    if os.path.isfile(report):
+        os.remove(report)
+    config = os.path.join(target, "config")
+    os.makedirs(config, exist_ok=True)
+    shutil.copy2(os.path.join(ROOT, "config", "templates.json"),
+                 os.path.join(config, "templates.json"))
+    if not os.path.isfile(os.path.join(config, "settings.json")):
+        shutil.copy2(os.path.join(ROOT, "config", "settings.json"),
+                     os.path.join(config, "settings.json"))
+    with open(os.path.join(target, "使用说明.txt"), "w", encoding="utf-8-sig") as handle:
+        handle.write(README)
+
+
+def dir_size(path: str) -> int:
+    total = 0
+    for base, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    return total
+
+
+def main() -> None:
+    """默认只打目录版（开发/日常都用它，启动最快）；单文件版用 --single 或 --both 才打。"""
+    both = "--both" in sys.argv
+    only_single = "--single" in sys.argv and not both
+    only_onedir = not both and not only_single
+    ensure_icon()
+
+    os.makedirs(DELIVERY, exist_ok=True)
+
+    if only_onedir or both:
+        dist = build(onefile=False)
+        target = os.path.join(DELIVERY, "PDFModify")
+        stage_onedir(dist, target)
+        print(f"目录版 -> {target}  ({dir_size(target) / 1048576:.1f} MB)")
+    if only_single or both:
+        dist = build(onefile=True)
+        target = os.path.join(DELIVERY, "PDFModify-单文件")
+        stage_single(dist, target)
+        print(f"单文件版 -> {target}  ({dir_size(target) / 1048576:.1f} MB)")
+
+
+if __name__ == "__main__":
+    main()
