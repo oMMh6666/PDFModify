@@ -1,0 +1,7 @@
+# 运行时
+PySide6-Essentials==6.8.1
+PyMuPDF==1.24.14
+
+# 打包与图标
+pyinstaller==6.11.1
+pillow==13.0.0

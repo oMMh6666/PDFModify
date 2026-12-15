@@ -1,0 +1,140 @@
+<div align="center">
+
+<img src="assets/app_icon_256.png" width="120" alt="PDFModify">
+
+# PDFModify
+
+**Windows 上的轻量 PDF 拼装 + 真涂黑工具。** 打开就是页面网格，排序、旋转、删页、插页、标密、拼版、打印全在这一个视图里完成。
+
+PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
+
+</div>
+
+---
+
+## 界面
+
+深色主题，多份文档同时打开时每页背面按来源染一圈颜色（左 6 页来自「验收报告」蓝、中间 3 页来自「报价单」橙、右边 1 页扫描件绿），页外勾选框用来选页：
+
+![主界面](docs/img/01-main.png)
+
+标记密文（涂黑）：在页面上拉框，点「应用涂黑」后文字、线条、位图像素被真正删除，复制不到原文：
+
+![标记密文](docs/img/02-redact.png)
+
+拼版：选中模板自动回填参数，改完可以存回模板或另存新模板：
+
+![拼版](docs/img/03-nup.png)
+
+浅色主题（`Ctrl+T`）：
+
+![浅色主题](docs/img/04-light.png)
+
+## 功能
+
+| 能力 | 说明 |
+| --- | --- |
+| 网格浏览 | `Ctrl+滚轮` 缩放，缩到能看见多页时每页**页面外**左上角出现勾选框（不压页面内容）；中键拖动画布，光标变抓手 |
+| 多文档合并 | 拖入 PDF = 追加，落点有竖线提示，可插在首页前、尾页后或任意两页之间；菜单/`Ctrl+O` 打开 = 替换当前文档 |
+| 来源配色 | 多份文档同屏时按来源给页面背板染 12 色之一，同源同色，方便看出哪些页来自哪个文件 |
+| 排序 / 旋转 / 删页 | 拖动改顺序、`Ctrl+R` / `Ctrl+Shift+R` 旋转 ±90°、`Del` 删页，全部可撤销 |
+| 真涂黑标密 | `Ctrl+B` 进入，拉框标记敏感区域；应用后走 MuPDF `add_redact_annot` + `apply_redactions`，区域内的文字与像素被移除，再画纯黑块，事后仍可撤销 |
+| 拼版 | `Ctrl+M`，多页缩排到一张纸（发票 2×2 等），纸张/方向/行列/边距/间距/填充顺序/自动旋转都可调，模板存在 `config\templates.json` |
+| 加密 | 保存时设打开密钥与编辑密钥，可勾选禁止修改/复制/打印 |
+| 提取 / 打印 | `Ctrl+E` 把选中页另存为新 PDF；`Ctrl+P` 走系统打印，有选中打选中、没选中打全部，保留页面旋转 |
+| 窗口记忆 | 窗口位置/大小写在 `config\settings.json`，下次原位打开；无记录或屏幕变了则居中 |
+
+## 下载与运行
+
+Windows 10 / 11，免安装：
+
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify-x.y.z-win64.zip`；
+2. 解压到任意目录，双击 `PDFModify.exe`；
+3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
+
+也可以自行打包（见下方「从源码构建」）。
+
+## 快捷键
+
+| 键 | 作用 |
+| --- | --- |
+| `Ctrl+O` / `Ctrl+W` | 打开（替换当前文档） / 关闭当前文档 |
+| `Ctrl+S` | 保存 / 导出 |
+| `Ctrl+E` / `Ctrl+M` / `Ctrl+P` | 提取选中页 / 拼版 / 打印 |
+| `Ctrl+B` | 标记密文（涂黑） |
+| `Ctrl+R` / `Ctrl+Shift+R` | 右转 / 左转 90° |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做（只在「编辑」菜单里，工具栏没有按钮，避免误点） |
+| `Ctrl+A` / `Del` | 全选 / 删除选中页 |
+| `Ctrl+滚轮`、`Ctrl+0`、`Ctrl+9` | 缩放、适合整页、适合宽度 |
+| `Ctrl+T` / `F5` | 深色与浅色切换 / 重新渲染 |
+| `Shift+滚轮` | 左右滚动 |
+
+## 从源码构建
+
+```powershell
+git clone https://github.com/oMMh6666/PDFModify.git
+cd PDFModify
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+
+# 开发态直接跑
+.\.venv\Scripts\python.exe src\main.py
+
+# 打包成目录版：delivery\PDFModify\（PDFModify.exe + _internal\ + config\）
+.\.venv\Scripts\python.exe build.py
+.\.venv\Scripts\python.exe build.py --single   # 单文件 exe，首次启动慢一些
+
+# 打包后核心层自检，结果写到 exe 同目录的 smoke_report.txt
+delivery\PDFModify\PDFModify.exe --smoke
+```
+
+程序图标以 `icon\app_icon.png` 为唯一锚点图：`scripts\make_icon.py` 按 16/20/24/32/40/48/64/96/128/256 十个尺寸分别出图（小尺寸单独内收 + 轻锐化），
+生成 `assets\app.ico` 与 `assets\app_icon_<size>.png`；`build.py` 检测到锚点图或脚本变新会自动重跑。
+
+## 测试
+
+```powershell
+.\.venv\Scripts\python.exe tests\selftest_core.py            # 核心层 55 项
+.\.venv\Scripts\python.exe tests\selftest_ui.py              # 界面 55 项
+.\.venv\Scripts\python.exe tests\verify_nup_templates.py     # 拼版模板 36 项
+.\.venv\Scripts\python.exe tests\verify_insert_and_colors.py # 插入位置 + 来源配色 21 项
+.\.venv\Scripts\python.exe tests\verify_v2_ux.py             # 交互细调 26 项
+.\.venv\Scripts\python.exe tests\verify_print.py             # 打印 7 项
+.\.venv\Scripts\python.exe tests\verify_window_and_cursor.py # 窗口记忆 + 抓手 18 项
+.\.venv\Scripts\python.exe tests\verify_paths_native.py      # 路径分隔符 14 项
+```
+
+样张由 `tests\make_samples.py` 生成；README 截图由 `tests\make_readme_shots.py` 生成（需真实桌面，不能设 `QT_QPA_PLATFORM=offscreen`，否则字体库不加载）。
+
+## 目录结构
+
+```
+PDFModify/
+├─ src/main.py                 入口（--smoke 自检、--exit-after 测速、命令行传入 PDF）
+├─ src/pdfmodify/
+│  ├─ pdfcore.py               唯一接触 PyMuPDF 的层：渲染 / 真涂黑 / 拼版 / 加密
+│  ├─ canvas.py                页面网格画布：流式布局、缩放、框选、拖放、标密交互
+│  ├─ pageitem.py              页面图元 + 标密框（8 手柄缩放）+ 来源色背板
+│  ├─ model.py / render.py     页面模型与撤销栈 / 位图缓存（按缩放档位分桶）
+│  ├─ dialogs.py               保存、拼版、密码输入
+│  ├─ mainwindow.py            工具栏、菜单、状态栏、脏标记、关闭提示
+│  ├─ icons.py / theme.py      矢量图标 / 深浅两套配色
+│  └─ smoke.py                 打包态自检
+├─ config/                     默认模板与设置（运行时会写在程序目录）
+├─ assets/                     图标（ICO + 各尺寸 PNG）
+├─ icon/app_icon.png           图标锚点大图
+├─ scripts/make_icon.py        锚点图 → 多尺寸 ICO
+├─ tests/                      自检脚本、样张、截图脚本
+├─ build.py                    PyInstaller 打包
+└─ docs/                       截图与开发笔记
+```
+
+## 已知边界
+
+- 只做页面级改动（排序、旋转、删除、提取、标密、拼版、打印），不编辑页面内的文字，也不插入空白页。
+- 极少数带复杂透明蒙版或特殊字体的 PDF，涂黑后若仍有残留，程序会在状态栏提示并栅格化兜底。
+- 仅支持 Windows 10 / 11。
+
+## 许可
+
+[MIT](LICENSE)

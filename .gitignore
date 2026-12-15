@@ -1,0 +1,15 @@
+# 虚拟环境与打包产物
+.venv/
+build_out/
+dist/
+delivery/
+__pycache__/
+*.py[cod]
+*.spec
+
+# 本机配置与会话状态（config\templates.json 是默认模板，保留）
+config/settings.json
+
+# 测试临时目录与迭代截图（docs\img 里的正式截图保留）
+tests/tmp_*/
+tests/shots/

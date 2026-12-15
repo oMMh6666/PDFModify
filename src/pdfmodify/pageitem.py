@@ -1,0 +1,359 @@
+"""画布上的页面图元与标密框图元。
+
+坐标约定（非常重要）：
+- 页面图元的本地坐标 = **显示点(pt)**，即"用户看到的页面"，已含用户旋转。
+  90/270 度时本地矩形是 (page_h, page_w)。
+- 位图本身是 MuPDF 渲染出来的正立页面（已含文档 /Rotate），画的时候按 ref.rotate
+  在 painter 上转，所以图元本地坐标始终是"看到的样子"。
+- 标密框也是本地坐标，因此缩放/旋转页面时不需要重算，导出时再把
+  "显示坐标 → 页面视觉坐标（去用户旋转）→ 内容坐标（去 /Rotate）"逐级映射。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QGraphicsRectItem
+
+PAGE_BG = QColor("#FFFFFF")
+PLACEHOLDER_BG = QColor("#3A3D42")
+BORDER = QColor("#4A4D52")
+BORDER_SELECTED = QColor("#2F7BF6")
+
+HANDLE_PT = 4.0          # 手柄半边长（pt）
+HANDLE_HIT_PT = 7.0      # 手柄命中半径（pt）
+MIN_BOX_PT = 3.0         # 标密框最小尺寸
+
+
+class PageItem(QGraphicsObject):
+    """一页（显示为位图，含选中边框）。"""
+
+    def __init__(self, canvas, ref) -> None:
+        super().__init__()
+        self.canvas = canvas
+        self.ref = ref
+        self._w, self._h = canvas.model.display_size(ref)   # 显示尺寸（含用户旋转）
+        self._pw, self._ph = canvas.model.page_size(ref)    # 页面视觉尺寸（不含用户旋转）
+        self._selected = False
+        self._pm: QPixmap | None = None
+        self._pm_bucket = 0
+        self._pm_version = -1
+        self._pm_error = ""
+        # 局部高清层：放大超过整页位图档位上限时，只覆盖"视口 ∩ 页面"那一块。
+        # 坐标是**页面视觉坐标**（page.rect 空间，含 /Rotate，不含用户旋转），
+        # 所以旋转页面不影响它，和基础位图在同一个绘制坐标系里叠加即可。
+        self._detail: QPixmap | None = None
+        self._detail_rect: QRectF | None = None
+        self._detail_ppp = 0.0
+        self._detail_version = -1
+        self.boxes: list["RedactBox"] = []
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+        self.setCacheMode(QGraphicsItem.NoCache)
+
+        # 背面衬底：同来源文档的页面同一颜色，多文档时一眼能看出哪几页来自同一个文件。
+        # 做成子图元（z=-1）而不是扩大 boundingRect，避免影响布局间距和命中测试。
+        self._source_index = -1
+        self._back = QGraphicsRectItem(self)
+        # 子项默认画在父项内容之上；要让它待在页面底下必须显式声明
+        self._back.setFlag(QGraphicsItem.ItemStacksBehindParent, True)
+        self._back.setPen(Qt.NoPen)
+        self._back.setBrush(Qt.NoBrush)
+        self._back.setZValue(-1)
+        self._back.setAcceptedMouseButtons(Qt.NoButton)
+        self._back.setAcceptHoverEvents(False)
+        self._back.setVisible(False)
+
+    # ---- 几何 ----
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return QRectF(0.0, 0.0, self._w, self._h)
+
+    def set_ref(self, ref) -> None:
+        """换成模型当前这一页的 PageRef 对象。
+
+        撤销/重做时 model 会重建 PageRef（uid 不变、对象换了），图元必须跟着换，
+        否则它读到的还是旧的旋转角/版本号 —— 页面就会原地画错或者看着"空了"。
+        """
+        if ref is self.ref:
+            return
+        self.ref = ref
+        self.sync_geometry()
+
+    def display_width(self) -> float:
+        return self._w
+
+    def display_height(self) -> float:
+        return self._h
+
+    def sync_geometry(self) -> bool:
+        """按当前 ref 的旋转角刷新显示尺寸。
+
+        旋转时**原地改**，不删了重建：位图先留着继续显示（下一档渲染好再替换），
+        用户点一下旋转不会看到页面闪成空白/占位块。返回 True 表示尺寸变了。
+        """
+        w, h = self.canvas.model.display_size(self.ref)
+        pw, ph = self.canvas.model.page_size(self.ref)
+        if (abs(w - self._w) < 0.01 and abs(h - self._h) < 0.01
+                and abs(pw - self._pw) < 0.01 and abs(ph - self._ph) < 0.01):
+            return False
+        self.prepareGeometryChange()
+        self._w, self._h = w, h
+        self._pw, self._ph = pw, ph
+        self.update()
+        self.update_backdrop()
+        return True
+
+    def page_rect_pt(self) -> QRectF:
+        return QRectF(0.0, 0.0, self._w, self._h)
+
+    # ---- 背面衬底（来源文档配色）----
+    def source_index(self) -> int:
+        return self._source_index
+
+    def set_source_index(self, index: int) -> None:
+        self._source_index = int(index)
+        self.update_backdrop()
+
+    def update_backdrop(self) -> None:
+        """按当前来源序号、缩放与主题刷新背面那一圈颜色的尺寸和颜色。"""
+        if self._source_index < 0:
+            if self._back.isVisible():
+                self._back.setVisible(False)
+            return
+        from .theme import doc_color
+
+        zoom = max(0.001, float(getattr(self.canvas, "zoom", 1.0)))
+        # 跟着缩放走：屏幕上始终约 4px 宽的一圈，缩小看也不会糊成一片
+        pad = max(1.2, 4.0 / zoom)
+        self._back.setRect(QRectF(-pad, -pad, self._w + 2 * pad, self._h + 2 * pad))
+        self._back.setBrush(QBrush(doc_color(self._source_index, self.canvas.is_dark())))
+        self._back.setVisible(True)
+
+    def set_selected(self, selected: bool) -> None:
+        if selected != self._selected:
+            self._selected = selected
+            self.update()
+
+    def is_selected(self) -> bool:
+        return self._selected
+
+    # ---- 位图 ----
+    def reset_pixmap(self) -> None:
+        self._pm = None
+        self._pm_bucket = 0
+        self._pm_version = -1
+        self._pm_error = ""
+        self.drop_detail()
+        self.update()
+
+    def pm_error(self) -> str:
+        return self._pm_error
+
+    def pm_bucket(self) -> int:
+        return self._pm_bucket
+
+    def pm_version(self) -> int:
+        return self._pm_version
+
+    def ensure_pixmap(self) -> bool:
+        """确保当前档位位图到位。返回 True 表示做了渲染工作。"""
+        canvas = self.canvas
+        need = max(32.0, self._w * canvas.zoom * canvas.dpr())
+        from .render import bucket_for  # 局部导入，避免循环
+
+        bucket = bucket_for(need)
+        version = canvas.model.ref_version(self.ref)
+        if self._pm is not None and self._pm_bucket == bucket and self._pm_version == version:
+            return False
+        pm = canvas.cache.exact(self.ref.doc_id, self.ref.page_no, bucket, version)
+        if pm is None:
+            doc = canvas.model.doc_of(self.ref)
+            if doc is None:
+                self._pm_error = "文档已关闭"
+                self.update()
+                return False
+            pm = canvas.render_page(doc, self.ref.page_no, bucket)
+            if pm is not None:
+                canvas.cache.store(self.ref.doc_id, self.ref.page_no, bucket, version, pm)
+        if pm is None:
+            # 渲染失败也要说清楚，否则页面上只剩一块深色，看着像"这页没了"
+            if not self._pm_error:
+                self._pm_error = "这一页渲染失败"
+            self.update()
+            return False
+        self._pm = pm
+        self._pm_bucket = bucket
+        self._pm_version = version
+        self._pm_error = ""
+        self.update()
+        return True
+
+    # ---- 局部高清层 ----
+    def drop_detail(self) -> None:
+        if self._detail is not None or self._detail_rect is not None:
+            self._detail = None
+            self._detail_rect = None
+            self._detail_ppp = 0.0
+            self._detail_version = -1
+            self.update()
+
+    def detail_rect(self) -> QRectF | None:
+        return self._detail_rect
+
+    def detail_ppp(self) -> float:
+        return self._detail_ppp
+
+    def detail_version(self) -> int:
+        return self._detail_version
+
+    def set_detail(self, pm: QPixmap, rect_visual: QRectF, ppp: float, version: int) -> None:
+        self._detail = pm
+        self._detail_rect = QRectF(rect_visual)
+        self._detail_ppp = float(ppp)
+        self._detail_version = int(version)
+        self.update()
+
+    def needs_detail(self, zoom: float, dpr: float) -> bool:
+        """整页位图已经不够密了（尤其被档位上限封顶时）才需要局部高清层。"""
+        if self._pm is None:
+            return False
+        need = max(32.0, self._w * zoom * dpr)
+        return self._pm.width() < need * 0.95
+
+    def detail_covers(self, area: QRectF, ppp: float, version: int) -> bool:
+        """已有高清块是否够用：版本对、区域包含、像素密度不小于需要的 95%。"""
+        if self._detail is None or self._detail_rect is None:
+            return False
+        if self._detail_version != version:
+            return False
+        if self._detail_ppp < ppp * 0.95:
+            return False
+        return self._detail_rect.adjusted(-0.5, -0.5, 0.5, 0.5).contains(area)
+
+    # ---- 绘制 ----
+    def paint(self, painter: QPainter, option, widget=None) -> None:  # noqa: D401
+        rect = self.boundingRect()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        if self._pm is not None:
+            painter.fillRect(rect, PAGE_BG)
+            painter.save()
+            painter.translate(self._w / 2.0, self._h / 2.0)
+            if self.ref.rotate:
+                painter.rotate(self.ref.rotate)
+            target = QRectF(-self._pw / 2.0, -self._ph / 2.0, self._pw, self._ph)
+            painter.drawPixmap(target, self._pm, QRectF(self._pm.rect()))
+            # 高清层盖在同一视觉坐标位置上：放大时这一块是重新按屏幕像素密度渲的。
+            # painter 此刻原点在页面中心（视觉坐标原点系是左上角），所以要减半宽高。
+            if self._detail is not None and self._detail_rect is not None:
+                r = self._detail_rect.translated(-self._pw / 2.0, -self._ph / 2.0)
+                painter.drawPixmap(r, self._detail, QRectF(self._detail.rect()))
+            painter.restore()
+        else:
+            painter.fillRect(rect, self.canvas.placeholder_bg())
+            painter.setPen(self.canvas.placeholder_text())
+            font = QFont()
+            font.setPointSizeF(max(6.0, min(self._w, self._h) * 0.05))
+            painter.setFont(font)
+            try:
+                index = self.canvas.model.index_of(self.ref.uid) + 1
+            except Exception:  # noqa: BLE001
+                index = 0
+            head = f"第 {index} 页" if index else "这一页"
+            if self._pm_error:
+                painter.drawText(rect, Qt.AlignCenter,
+                                 f"{head}没渲染出来\n{self._pm_error}\n按 F5 重新渲染")
+            else:
+                painter.drawText(rect, Qt.AlignCenter, f"{head}\n渲染中…")
+
+        pen = QPen(BORDER_SELECTED if self._selected else self.canvas.border_color())
+        pen.setCosmetic(True)
+        pen.setWidth(2 if self._selected else 1)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(rect)
+
+    def itemChange(self, change, value):  # noqa: N802
+        return super().itemChange(change, value)
+
+
+class RedactBox(QGraphicsObject):
+    """一个待应用的标密框：可移动、可拖边角缩放。"""
+
+    # 手柄顺序：左上 上 右上 右 右下 下 左下 左
+    HANDLES = ("tl", "t", "tr", "r", "br", "b", "bl", "l")
+
+    def __init__(self, canvas, uid: str, rect: QRectF, page: PageItem) -> None:
+        super().__init__(page)
+        self.canvas = canvas
+        self.uid = uid
+        self.page = page
+        self.selected = False
+        self._rect = QRectF(rect).normalized()
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+
+    # ---- 几何 ----
+    def rect_pt(self) -> QRectF:
+        return QRectF(self._rect)
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return self._rect.adjusted(-HANDLE_PT - 1, -HANDLE_PT - 1, HANDLE_PT + 1, HANDLE_PT + 1)
+
+    def set_rect(self, rect: QRectF, notify: bool = True) -> None:
+        rect = rect.normalized()
+        bounds = self.page.page_rect_pt()
+        x0 = max(bounds.left(), min(rect.left(), bounds.right() - MIN_BOX_PT))
+        y0 = max(bounds.top(), min(rect.top(), bounds.bottom() - MIN_BOX_PT))
+        x1 = min(bounds.right(), max(rect.right(), x0 + MIN_BOX_PT))
+        y1 = min(bounds.bottom(), max(rect.bottom(), y0 + MIN_BOX_PT))
+        new = QRectF(x0, y0, x1 - x0, y1 - y0)
+        if new == self._rect:
+            return
+        self.prepareGeometryChange()
+        self._rect = new
+        self.update()
+        if notify:
+            self.canvas.mark_changed(self)
+
+    def set_selected(self, selected: bool) -> None:
+        if selected != self.selected:
+            self.selected = selected
+            self.update()
+
+    # ---- 手柄 ----
+    def handle_points(self) -> list[tuple[str, float, float]]:
+        r = self._rect
+        cx, cy = r.center().x(), r.center().y()
+        return [
+            ("tl", r.left(), r.top()), ("t", cx, r.top()), ("tr", r.right(), r.top()),
+            ("r", r.right(), cy), ("br", r.right(), r.bottom()), ("b", cx, r.bottom()),
+            ("bl", r.left(), r.bottom()), ("l", r.left(), cy),
+        ]
+
+    def hit_handle(self, pos) -> str | None:
+        for name, hx, hy in self.handle_points():
+            if abs(pos.x() - hx) <= HANDLE_HIT_PT and abs(pos.y() - hy) <= HANDLE_HIT_PT:
+                return name
+        return None
+
+    # ---- 绘制 ----
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # 预览就按"真黑块"来画（留一点点透，方便确认压到了什么）
+        painter.fillRect(self._rect, QColor(0, 0, 0, 215))
+
+        pen = QPen(QColor("#FF5A5A") if not self.selected else QColor("#FFD166"))
+        pen.setCosmetic(True)
+        pen.setWidth(1)
+        pen.setStyle(Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(self._rect)
+
+        if self.selected:
+            painter.setPen(QPen(QColor("#FFD166"), 0))
+            painter.setBrush(QBrush(QColor("#FFFFFF")))
+            for _name, hx, hy in self.handle_points():
+                painter.drawRect(QRectF(hx - HANDLE_PT, hy - HANDLE_PT, HANDLE_PT * 2, HANDLE_PT * 2))

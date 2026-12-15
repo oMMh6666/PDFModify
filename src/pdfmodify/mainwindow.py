@@ -1,0 +1,976 @@
+"""主窗口：工具栏 + 标密条 + 页面画布 + 状态栏。"""
+
+from __future__ import annotations
+
+import os
+import traceback
+
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import (QAction, QKeySequence, QPainter, QPixmap, QTransform)
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QMainWindow, QMessageBox, QPushButton, QToolBar,
+                               QVBoxLayout, QWidget)
+
+from . import APP_NAME, __version__, paths, pdfcore, templates
+from .canvas import Canvas
+from .dialogs import NupDialog, PasswordDialog, SaveDialog
+from .icons import app_icon, make_icon
+from .model import Model
+from .paths import native_path
+from .render import pixmap_to_qimage
+from .settings import Settings
+from .theme import apply_palette
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__()
+        self.settings = settings
+        self.theme_name = str(settings.get("theme") or "dark")
+        self.model = Model(self)
+        self._saved_path: str = ""
+        self._edit_count = 0
+        self._baseline = 0
+        self._ask_on_close = True
+        self._pending_center = False
+        self._templates = templates.load_templates()
+        self._icon_map: dict[QAction, str] = {}
+
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(app_icon())
+        self.setAcceptDrops(True)
+
+        self._restore_window(settings)
+
+        self.canvas = Canvas(self.model, self)
+        self.canvas.plain_wheel_zoom_enabled = bool(settings.get("plain_wheel_zoom"))
+
+        central = QWidget(self)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.redact_bar = self._build_redact_bar()
+        layout.addWidget(self.redact_bar)
+        layout.addWidget(self.canvas, 1)
+        self.setCentralWidget(central)
+
+        self._build_actions()
+        self._build_toolbar()
+        self._build_menus()
+        self._build_statusbar()
+
+        self.canvas.selectionChanged.connect(self._on_selection_changed)
+        self.canvas.zoomChanged.connect(self._on_zoom_changed)
+        self.canvas.marksChanged.connect(self._on_marks_changed)
+        self.canvas.currentChanged.connect(lambda _ref: self._refresh_actions())
+        self.canvas.statusMessage.connect(self._flash)
+        self.canvas.filesDropped.connect(self.open_files)
+        self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
+        self.canvas.modeChanged.connect(self._on_mode_changed)
+        self.model.structureChanged.connect(self._on_edit)
+        self.model.contentChanged.connect(lambda *_: self._on_edit())
+
+        self.redact_bar.setVisible(False)
+        self.canvas.apply_theme(self.theme_name)
+        self._refresh_actions()
+        self._update_status()
+        QTimer.singleShot(0, lambda: self.canvas.setFocus())
+
+    # ------------------------------------------------------------------ #
+    # 界面搭建
+    # ------------------------------------------------------------------ #
+    def _build_redact_bar(self) -> QFrame:
+        bar = QFrame(self)
+        bar.setObjectName("redactBar")
+        bar.setFixedHeight(46)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(12)
+
+        tag = QLabel("标记密文(涂黑)")
+        tag.setStyleSheet("font-weight:600; color:#FF8A8A;")
+        layout.addWidget(tag)
+
+        self.mark_label = QLabel("已标 0 处")
+        layout.addWidget(self.mark_label)
+
+        hint = QLabel("在页面上拖出方框 · 框内可拖动位置 · 边角可缩放 · Del 删除选中框")
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+        layout.addStretch(1)
+
+        self.btn_clear_marks = QPushButton("清除标记")
+        self.btn_clear_marks.clicked.connect(self.canvas.clear_marks)
+        layout.addWidget(self.btn_clear_marks)
+
+        self.btn_apply = QPushButton("应用涂黑")
+        self.btn_apply.setObjectName("primary")
+        self.btn_apply.setToolTip("把标出的区域从 PDF 内容中真正删除，再盖上黑块")
+        self.btn_apply.clicked.connect(self._apply_marks)
+        layout.addWidget(self.btn_apply)
+
+        self.btn_leave_redact = QPushButton("退出标密")
+        self.btn_leave_redact.clicked.connect(lambda: self._set_redact_mode(False))
+        layout.addWidget(self.btn_leave_redact)
+        return bar
+
+    def _build_actions(self) -> None:
+        self.act_open = QAction("打开", self)
+        self.act_open.setShortcut(QKeySequence.Open)
+        self.act_open.triggered.connect(self.choose_files)
+
+        self.act_save = QAction("保存/导出", self)
+        self.act_save.setShortcut(QKeySequence.Save)
+        self.act_save.triggered.connect(self.save_as)
+
+        self.act_close_doc = QAction("关闭当前文档", self)
+        self.act_close_doc.setShortcut(QKeySequence("Ctrl+W"))
+        self.act_close_doc.setToolTip("关闭当前文档（Ctrl+W）——回到空白状态，程序不退出")
+        self.act_close_doc.triggered.connect(lambda: self.close_document())
+
+        self.act_print = QAction("打印", self)
+        self.act_print.setShortcut(QKeySequence.Print)
+        self.act_print.setToolTip("打印当前选中页（未选中则打印全部）")
+        self.act_print.triggered.connect(self.print_pages)
+
+        self.act_extract = QAction("提取选中页", self)
+        self.act_extract.setShortcut("Ctrl+E")
+        self.act_extract.triggered.connect(self.extract_selected)
+
+        self.act_nup = QAction("拼版", self)
+        self.act_nup.setShortcut("Ctrl+M")
+        self.act_nup.triggered.connect(self.nup)
+
+        self.act_rot_left = QAction("左转 90°", self)
+        self.act_rot_left.setShortcut("Ctrl+Shift+R")
+        self.act_rot_left.triggered.connect(lambda: self.rotate(-90))
+
+        self.act_rot_right = QAction("右转 90°", self)
+        self.act_rot_right.setShortcut("Ctrl+R")
+        self.act_rot_right.triggered.connect(lambda: self.rotate(90))
+
+        self.act_delete = QAction("删除页", self)
+        self.act_delete.setShortcut(QKeySequence.Delete)
+        self.act_delete.setShortcutContext(Qt.WindowShortcut)
+        self.act_delete.triggered.connect(self.delete_pages)
+
+        self.act_undo = QAction("撤销", self)
+        self.act_undo.setShortcut(QKeySequence.Undo)
+        self.act_undo.triggered.connect(self.undo)
+
+        self.act_redo = QAction("重做", self)
+        self.act_redo.setShortcut(QKeySequence("Ctrl+Y"))
+        self.act_redo.triggered.connect(self.redo)
+
+        self.act_select_all = QAction("全选", self)
+        self.act_select_all.setShortcut(QKeySequence.SelectAll)
+        self.act_select_all.triggered.connect(self.canvas.select_all)
+
+        self.act_redact = QAction("标记密文(涂黑)", self)
+        self.act_redact.setCheckable(True)
+        self.act_redact.setShortcut("Ctrl+B")
+        self.act_redact.setToolTip("标记密文(涂黑)（Ctrl+B）：框选后彻底抹除内容")
+        self.act_redact.toggled.connect(self._set_redact_mode)
+
+        self.act_zoom_in = QAction("放大", self)
+        self.act_zoom_in.setShortcut(QKeySequence.ZoomIn)
+        self.act_zoom_in.triggered.connect(self.canvas.zoom_in)
+
+        self.act_zoom_out = QAction("缩小", self)
+        self.act_zoom_out.setShortcut(QKeySequence.ZoomOut)
+        self.act_zoom_out.triggered.connect(self.canvas.zoom_out)
+
+        self.act_fit_page = QAction("适合整页", self)
+        self.act_fit_page.setShortcut("Ctrl+0")
+        self.act_fit_page.triggered.connect(self.canvas.fit_page)
+
+        self.act_fit_width = QAction("适合宽度", self)
+        self.act_fit_width.setShortcut("Ctrl+9")
+        self.act_fit_width.triggered.connect(self.canvas.fit_width)
+
+        self.act_theme = QAction("深色/浅色", self)
+        self.act_theme.setShortcut("Ctrl+T")
+        self.act_theme.triggered.connect(self.toggle_theme)
+
+        self.act_refresh = QAction("重新渲染", self)
+        self.act_refresh.setShortcut("F5")
+        self.act_refresh.setToolTip("重新渲染所有页面（F5）——页面显示异常时用")
+        self.act_refresh.triggered.connect(self.refresh_view)
+
+        self.act_about = QAction("关于", self)
+        self.act_about.triggered.connect(self.show_about)
+
+        self.addActions([self.act_open, self.act_save, self.act_print, self.act_extract, self.act_nup,
+                         self.act_close_doc,
+                         self.act_rot_left, self.act_rot_right, self.act_delete,
+                         self.act_undo, self.act_redo, self.act_redact, self.act_refresh])
+
+        for act, name in ((self.act_open, "open"), (self.act_save, "save"),
+                          (self.act_print, "print"),
+                          (self.act_rot_left, "rotate_left"), (self.act_rot_right, "rotate_right"),
+                          (self.act_delete, "delete"), (self.act_nup, "nup"),
+                          (self.act_extract, "extract"), (self.act_redact, "redact"),
+                          (self.act_undo, "undo"), (self.act_redo, "redo"),
+                          (self.act_zoom_in, "zoom_in"), (self.act_zoom_out, "zoom_out"),
+                          (self.act_fit_page, "fit"), (self.act_theme, "theme"),
+                          (self.act_about, "about")):
+            self._icon_map[act] = name
+        self._apply_icons()
+
+        tips = {
+            self.act_open: "打开 PDF（Ctrl+O）——替换当前文档；要多个文件拼在一起请拖入",
+            self.act_save: "保存/导出为新的 PDF（Ctrl+S）——可加打开密钥与编辑密钥",
+            self.act_close_doc: "关闭当前文档（Ctrl+W），回到空白状态",
+            self.act_print: "打印（Ctrl+P）：选中页打印，未选中则打印全部",
+            self.act_rot_left: "左转 90°（Ctrl+Shift+R）",
+            self.act_rot_right: "右转 90°（Ctrl+R）",
+            self.act_delete: "删除选中页（Del）",
+            self.act_extract: "把选中页单独提取成 PDF（Ctrl+E）",
+            self.act_nup: "拼版：多页合并到一张纸（Ctrl+M）",
+            self.act_redact: "标记密文(涂黑)（Ctrl+B，或双击页面）",
+            self.act_undo: "撤销（Ctrl+Z）",
+            self.act_redo: "重做（Ctrl+Y）",
+            self.act_zoom_in: "放大（Ctrl+=）",
+            self.act_zoom_out: "缩小（Ctrl+-）",
+            self.act_fit_page: "适合整页（Ctrl+0）",
+            self.act_fit_width: "适合宽度（Ctrl+9）",
+            self.act_theme: "深色/浅色切换（Ctrl+T）",
+            self.act_about: "关于",
+        }
+        for act, tip in tips.items():
+            act.setToolTip(tip)
+            act.setStatusTip(tip)
+
+    def _apply_icons(self) -> None:
+        for act, name in self._icon_map.items():
+            act.setIcon(make_icon(name, self.theme_name))
+
+    def _build_toolbar(self) -> None:
+        bar = QToolBar("主工具栏", self)
+        bar.setMovable(False)
+        bar.setIconSize(QSize(24, 24))
+        bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.addToolBar(bar)
+
+        bar.addAction(self.act_open)
+        bar.addAction(self.act_save)
+        bar.addAction(self.act_print)
+        bar.addSeparator()
+        # 撤销/重做只留在"编辑"菜单和快捷键里：放工具栏上最容易被误点，
+        # 而且日常用得少，按用户要求不占工具栏位置。
+        bar.addAction(self.act_delete)
+        bar.addSeparator()
+        bar.addAction(self.act_extract)
+        bar.addAction(self.act_nup)
+        bar.addAction(self.act_redact)
+        bar.addSeparator()
+        bar.addAction(self.act_rot_left)
+        bar.addAction(self.act_rot_right)
+        bar.addSeparator()
+        bar.addAction(self.act_zoom_out)
+        bar.addAction(self.act_zoom_in)
+        bar.addAction(self.act_fit_page)
+
+        # 图标本身就够清楚的按钮只用图标，省横向空间
+        for act in (self.act_rot_left, self.act_rot_right, self.act_delete,
+                    self.act_zoom_in, self.act_zoom_out, self.act_fit_page):
+            button = bar.widgetForAction(act)
+            if button is not None:
+                button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+
+    def _build_menus(self) -> None:
+        menubar = self.menuBar()
+        file_menu = menubar.addMenu("文件")
+        file_menu.addAction(self.act_open)
+        file_menu.addAction(self.act_save)
+        file_menu.addAction(self.act_print)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_close_doc)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_extract)
+        file_menu.addAction(self.act_nup)
+        file_menu.addSeparator()
+        file_menu.addAction(QAction("退出", self, triggered=self.close))
+
+        edit_menu = menubar.addMenu("编辑")
+        edit_menu.addAction(self.act_undo)
+        edit_menu.addAction(self.act_redo)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.act_select_all)
+        edit_menu.addAction(self.act_delete)
+        edit_menu.addAction(self.act_rot_left)
+        edit_menu.addAction(self.act_rot_right)
+
+        view_menu = menubar.addMenu("视图")
+        view_menu.addAction(self.act_zoom_in)
+        view_menu.addAction(self.act_zoom_out)
+        view_menu.addAction(self.act_fit_page)
+        view_menu.addAction(self.act_fit_width)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_refresh)
+        view_menu.addAction(self.act_theme)
+
+        help_menu = menubar.addMenu("帮助")
+        help_menu.addAction(self.act_about)
+
+    def _build_statusbar(self) -> None:
+        bar = self.statusBar()
+        self.lbl_stats = QLabel("")
+        self.lbl_hint = QLabel("拖动 PDF 到这里，或按 Ctrl+O 打开")
+        self.lbl_zoom = QLabel("100%")
+        bar.addWidget(self.lbl_stats)
+        bar.addWidget(self.lbl_hint, 1)
+        bar.addPermanentWidget(self.lbl_zoom)
+
+    # ------------------------------------------------------------------ #
+    # 状态刷新
+    # ------------------------------------------------------------------ #
+    def _refresh_actions(self) -> None:
+        has_pages = bool(self.model.pages)
+        has_sel = bool(self.canvas.selection)
+        redact = self.canvas.mode == "redact"
+        self.act_save.setEnabled(has_pages)
+        self.act_print.setEnabled(has_pages)
+        self.act_close_doc.setEnabled(has_pages)
+        self.act_rot_left.setEnabled(has_sel)
+        self.act_rot_right.setEnabled(has_sel)
+        self.act_delete.setEnabled(has_sel and not redact)
+        self.act_extract.setEnabled(has_sel)
+        self.act_nup.setEnabled(has_pages)
+        self.act_redact.setEnabled(has_pages)
+        self.act_undo.setEnabled(self.model.can_undo())
+        self.act_redo.setEnabled(self.model.can_redo())
+        self.act_zoom_in.setEnabled(has_pages)
+        self.act_zoom_out.setEnabled(has_pages)
+        self.act_fit_page.setEnabled(has_pages)
+        self.act_fit_width.setEnabled(has_pages)
+        self.act_select_all.setEnabled(has_pages)
+        if self.act_redact.isChecked() != redact:
+            self.act_redact.blockSignals(True)
+            self.act_redact.setChecked(redact)
+            self.act_redact.blockSignals(False)
+        self.redact_bar.setVisible(redact)
+        self._update_status()
+
+    def is_dirty(self) -> bool:
+        """有没有"还没导出就会丢"的改动。刚导入文件本身不算改。"""
+        return self._edit_count > self._baseline
+
+    def _on_edit(self) -> None:
+        self._edit_count += 1
+        self._update_status()
+
+    def _update_status(self) -> None:
+        pages = len(self.model.pages)
+        if not pages:
+            self.lbl_stats.setText("未打开文件")
+            self.setWindowTitle(APP_NAME)
+        else:
+            text = f"{len(self.model.docs)} 个文件 · {pages} 页"
+            sel = len(self.canvas.selection)
+            if sel:
+                text += f" · 已选 {sel} 页"
+            self.lbl_stats.setText(text)
+            name = self._title_name()
+            star = " *" if self.is_dirty() else ""
+            self.setWindowTitle(f"{name}{star} — {APP_NAME}")
+        self.lbl_zoom.setText(f"{self.canvas.zoom_percent()}%")
+
+    def _title_name(self) -> str:
+        if self._saved_path:
+            return os.path.basename(self._saved_path)
+        infos = list(self.model.docs.values())
+        if not infos:
+            return APP_NAME
+        if len(infos) == 1:
+            return infos[0].name
+        return f"{infos[0].name} 等 {len(infos)} 个文件"
+
+    def _on_selection_changed(self) -> None:
+        self._refresh_actions()
+
+    def _on_zoom_changed(self, _zoom: float) -> None:
+        self.lbl_zoom.setText(f"{self.canvas.zoom_percent()}%")
+
+    def _on_marks_changed(self, count: int) -> None:
+        self.mark_label.setText(f"已标 {count} 处")
+        self.btn_apply.setEnabled(count > 0)
+        self.btn_clear_marks.setEnabled(count > 0)
+
+    def _flash(self, message: str) -> None:
+        self.lbl_hint.setText(message)
+        QTimer.singleShot(6000, lambda: self.lbl_hint.setText(
+            "" if self.model.pages else "拖动 PDF 到这里，或按 Ctrl+O 打开"))
+
+    def _on_page_double_clicked(self, uid: str) -> None:
+        self._set_redact_mode(True)
+
+    def _on_mode_changed(self, mode: str) -> None:
+        """画布自己切模式（Esc / 双击）时，同步工具栏与标密条。"""
+        self._refresh_actions()
+
+    # ------------------------------------------------------------------ #
+    # 打开文件
+    # ------------------------------------------------------------------ #
+    def choose_files(self) -> None:
+        """菜单/Ctrl+O：打开 = 换一个文档（先关掉当前的），不是插入。
+
+        要把别的 PDF 追加进来，直接拖进窗口即可（拖入才是插入）。
+        """
+        start = self.settings.get("last_dir") or ""
+        files, _ = QFileDialog.getOpenFileNames(self, "打开 PDF", native_path(start),
+                                                "PDF 文件 (*.pdf)")
+        if not files:
+            return
+        files = [native_path(f) for f in files]
+        if not self.close_document():      # 有未导出的改动时先问，用户取消就不换
+            return
+        self.settings.set("last_dir", os.path.dirname(files[0]))
+        self.settings.save()
+        self.open_files(files, -1)
+
+    def close_document(self, ask: bool = True) -> bool:
+        """关闭当前文档，回到空白状态（程序不退出）。返回是否真的关掉了。"""
+        if not self.model.pages:
+            return True
+        if ask and self.is_dirty():
+            box = QMessageBox(self)
+            box.setWindowTitle("关闭前保存吗？")
+            box.setText("当前文档的改动还没有导出成 PDF。")
+            box.setInformativeText("“保存”会打开保存对话框；“丢弃”直接关闭。")
+            save_button = box.addButton("保存…", QMessageBox.AcceptRole)
+            discard_button = box.addButton("丢弃", QMessageBox.DestructiveRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(save_button)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is save_button:
+                self.save_as()
+                if self.is_dirty():        # 保存对话框里点了取消
+                    return False
+            elif clicked is not discard_button:
+                return False
+
+        self.canvas.clear_selection()
+        self.canvas.marks.clear()
+        if self.canvas.mode != "browse":     # 关文档时顺手退出标记密文模式，别留个空条
+            self.canvas.set_mode("browse")
+        self.model.close_all()
+        self.canvas.cache.clear()
+        self.canvas.rebuild()
+        self._saved_path = ""
+        self._edit_count = 0
+        self._baseline = 0
+        self._refresh_actions()
+        self._flash("已关闭文档")
+        return True
+
+    def open_files(self, paths_in, index: int = -1) -> None:
+        # 入口统一分隔符：拖放/命令行拿到的路径可能有正斜杠，后面保存、显示都用反斜杠
+        files = [native_path(p) for p in paths_in if str(p).lower().endswith(".pdf")]
+        skipped = len(paths_in) - len(files)
+        if not files:
+            self._flash("只支持 PDF 文件")
+            return
+        insert_at = len(self.model.pages) if index < 0 or index > len(self.model.pages) else index
+        want_at = insert_at          # 记住拖进来的落点，导入后滚过去让人确认
+        total_before = len(self.model.pages)
+        errors: list[str] = []
+        added = 0
+        first_batch = not self.model.pages
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            with self.model.edit("导入 PDF"):
+                for path in files:
+                    try:
+                        _info, refs = self.model.open_document(path, None)
+                    except pdfcore.PasswordRequired:
+                        password = self._ask_password(os.path.basename(path))
+                        if password is None:
+                            continue
+                        try:
+                            _info, refs = self.model.open_document(path, password)
+                        except pdfcore.PdfError as exc:
+                            errors.append(f"{os.path.basename(path)}：{exc}")
+                            continue
+                    except pdfcore.PdfError as exc:
+                        errors.append(f"{os.path.basename(path)}：{exc}")
+                        continue
+                    self.model.insert_refs(refs, insert_at)
+                    insert_at += len(refs)
+                    added += len(refs)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if added:
+            self.canvas.rebuild()
+            self.canvas.setFocus()
+            if self._baseline == 0:
+                self._baseline = self._edit_count
+            if first_batch:
+                self.canvas.current_uid = self.model.pages[0].uid
+                self.canvas.select([self.model.pages[0].uid])
+                mode = str(self.settings.get("initial_zoom") or "fit_height")
+                if mode == "fit_width":
+                    self.canvas.fit_width()
+                else:
+                    self.canvas.fit_page()
+                self._flash(f"已导入 {added} 页")
+            else:
+                # 插在已有文档中间时，选中刚插进来的页并滚过去，方便确认位置对不对
+                new_refs = self.model.pages[want_at:want_at + added]
+                uids = [r.uid for r in new_refs]
+                if uids:
+                    self.canvas.select(uids)
+                    self.canvas.current_uid = uids[0]
+                    self.canvas.ensure_visible(uids[0])
+                where = f"插在第 {want_at + 1} 页位置" if want_at < total_before else "追加到最后"
+                self._flash(f"已导入 {added} 页（{where}）")
+        if skipped:
+            errors.append(f"忽略 {skipped} 个非 PDF 文件")
+        self._refresh_actions()
+        if errors:
+            QMessageBox.warning(self, "导入时有问题", "\n".join(errors[:10]))
+
+    def _ask_password(self, filename: str) -> str | None:
+        while True:
+            dialog = PasswordDialog(filename, self)
+            if dialog.exec() != PasswordDialog.Accepted:
+                return None
+            password = dialog.password()
+            if password:
+                return password
+
+    # ------------------------------------------------------------------ #
+    # 页面操作
+    # ------------------------------------------------------------------ #
+    def rotate(self, delta: int) -> None:
+        if not self.canvas.selection:
+            return
+        uids = list(self.canvas.selection)
+        self.canvas.rotate_marks(uids, delta)   # 没应用的标密框跟着页面一起转
+        with self.model.edit("旋转页面"):
+            self.model.rotate_refs(uids, delta)
+        for uid in uids:                        # 转完别让页面被挤出视口
+            self.canvas.ensure_visible(uid)
+        self._flash("已旋转 90°" if delta else "")
+
+    def delete_pages(self) -> None:
+        if not self.canvas.selection or self.canvas.mode == "redact":
+            return
+        count = len(self.canvas.selection)
+        with self.model.edit("删除页面"):
+            self.model.remove_refs(self.canvas.selection)
+        self.canvas.clear_selection()
+        self._flash(f"已删除 {count} 页（Ctrl+Z 可撤销）")
+
+    def undo(self) -> None:
+        label = self.model.undo()
+        self.canvas.marks.clear()
+        self.canvas.rebuild()
+        self._flash(f"已撤销：{label}" if label else "没有可撤销的操作")
+
+    def redo(self) -> None:
+        label = self.model.redo()
+        self.canvas.marks.clear()
+        self.canvas.rebuild()
+        self._flash(f"已重做：{label}" if label else "没有可重做的操作")
+
+    # ------------------------------------------------------------------ #
+    # 标密
+    # ------------------------------------------------------------------ #
+    def _set_redact_mode(self, enabled: bool) -> None:
+        if enabled and not self.model.pages:
+            self._refresh_actions()
+            return
+        if enabled:
+            ref = self.canvas.current_ref()
+            # 先把标密条显示出来并让布局生效，视口高度才是最终值，
+            # 否则"适合整页高度"会按旧高度算，页面底部被裁掉。
+            self.redact_bar.setVisible(True)
+            central = self.centralWidget()
+            if central is not None and central.layout() is not None:
+                central.layout().activate()
+            self.canvas.set_mode("redact", ref.uid if ref else None)
+            self._flash("标记密文(涂黑)：拖出方框标记要涂黑的区域，点“应用涂黑”生效")
+        else:
+            self.canvas.set_mode("browse")
+            self._flash("已退出标记密文模式")
+        self._refresh_actions()
+        self.canvas.setFocus()
+        self._on_marks_changed(self.canvas.mark_count())
+
+    def _apply_marks(self) -> None:
+        if self.canvas.mark_count() == 0:
+            self._flash("还没有标出任何区域")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            message = self.canvas.apply_marks()
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("涂黑失败", exc)
+            return
+        QApplication.restoreOverrideCursor()
+        self._on_marks_changed(0)
+        self._flash(message)
+        self._refresh_actions()
+
+    # ------------------------------------------------------------------ #
+    # 拼版 / 提取 / 保存
+    # ------------------------------------------------------------------ #
+    def nup(self) -> None:
+        if not self.model.pages:
+            return
+        self._templates = templates.load_templates()
+        selected = len(self.canvas.selection)
+        dialog = NupDialog(self._templates, selected, len(self.model.pages), self)
+        if dialog.exec() != NupDialog.Accepted:
+            return
+        tpl = dialog.template()
+        self._templates = templates.load_templates()   # 对话框里可能刚存过模板
+        refs = self.canvas.selected_refs() if dialog.use_selected() else list(self.model.pages)
+        if not refs:
+            refs = list(self.model.pages)
+        items = self.model.export_items(refs)
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            doc, sheets = pdfcore.build_nup_document(tpl, items, auto_rotate=tpl.auto_rotate)
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("拼版失败", exc)
+            return
+        QApplication.restoreOverrideCursor()
+
+        if sheets == 0:
+            pdfcore.close_quietly(doc)
+            QMessageBox.warning(self, "拼版", "没有可拼版的页面")
+            return
+
+        if dialog.replace_in_place():
+            new_refs = self.model.add_generated_document(doc, f"拼版 {tpl.name}")
+            uids = [r.uid for r in refs]
+            with self.model.edit("拼版"):
+                self.model.replace_refs(uids, new_refs)
+            self.canvas.clear_selection()
+            if new_refs:
+                self.canvas.current_uid = new_refs[0].uid
+                self.canvas.select([new_refs[0].uid])
+            self._flash(f"拼版完成：{len(refs)} 页 → {sheets} 张拼版页")
+        else:
+            start = self.settings.get("last_dir") or ""
+            default = os.path.join(start, f"{tpl.id}-拼版.pdf")
+            path, _ = QFileDialog.getSaveFileName(self, "保存拼版结果", native_path(default),
+                                                  "PDF 文件 (*.pdf)")
+            if not path:
+                pdfcore.close_quietly(doc)
+                return
+            path = native_path(path)
+            if not path.lower().endswith(".pdf"):
+                path += ".pdf"
+            try:
+                pdfcore.save_new_document(doc, path)
+            except pdfcore.PdfError as exc:
+                QMessageBox.warning(self, "保存失败", str(exc))
+                return
+            finally:
+                pdfcore.close_quietly(doc)
+            self.settings.set("last_dir", os.path.dirname(path))
+            self.settings.save()
+            self._flash(f"已保存拼版文件：{os.path.basename(path)}（{sheets} 页）")
+        self._refresh_actions()
+
+    def print_pages(self) -> None:
+        """打印：有选中页打选中，否则打全部；每页按页面比例居中适配纸张。"""
+        refs = self.canvas.selected_refs() or list(self.model.pages)
+        if not refs:
+            return
+
+        printer = QPrinter(QPrinter.HighResolution)
+        dialog = QPrintDialog(printer, self)
+        dialog.setWindowTitle("打印 PDF")
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            total, failures = self._print_refs(printer, refs)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if failures:
+            QMessageBox.warning(self, "打印", f"有 {failures} 页渲染失败，已跳过")
+        else:
+            self._flash(f"已发送到打印机：{total} 页")
+
+    def _print_refs(self, printer: QPrinter, refs: list) -> tuple[int, int]:
+        """把给定页引用绘制到 printer 上，返回 (总页数, 失败页数)。"""
+        painter = QPainter()
+        if not painter.begin(printer):
+            QMessageBox.warning(self, "打印", "无法启动打印机")
+            return 0, len(refs)
+
+        # HighResolution 下坐标系是设备像素，直接按设备像素矩形适配
+        page_rect = printer.pageRect(QPrinter.DevicePixel)
+        total = len(refs)
+        failures = 0
+        for i, ref in enumerate(refs):
+            doc = self.model.doc_of(ref)
+            if doc is None:
+                failures += 1
+                continue
+            try:
+                pix = pdfcore.render_page_pixmap(doc, ref.page_no, 2480)
+                pm = QPixmap.fromImage(pixmap_to_qimage(pix))
+                if ref.rotate:
+                    pm = pm.transformed(QTransform().rotate(ref.rotate),
+                                        Qt.SmoothTransformation)
+            except Exception:  # noqa: BLE001
+                failures += 1
+                continue
+
+            ar = pm.width() / pm.height() if pm.height() else 1.0
+            pw, ph = page_rect.width(), page_rect.height()
+            if pw / ph > ar:            # 纸张更宽 → 以高为准
+                bh = ph
+                bw = bh * ar
+            else:
+                bw = pw
+                bh = bw / ar
+            x = page_rect.x() + (pw - bw) / 2
+            y = page_rect.y() + (ph - bh) / 2
+            painter.drawPixmap(QRectF(x, y, bw, bh), pm, QRectF(pm.rect()))
+            if i < total - 1:
+                printer.newPage()
+        painter.end()
+        return total, failures
+
+    def extract_selected(self) -> None:
+        refs = self.canvas.selected_refs()
+        if not refs:
+            self._flash("先选中要提取的页面")
+            return
+        start = self.settings.get("last_dir") or ""
+        infos = list(self.model.docs.values())
+        base = os.path.splitext(infos[0].name)[0] if infos else "提取"
+        default = os.path.join(start, f"{base}-提取{len(refs)}页.pdf")
+        path, _ = QFileDialog.getSaveFileName(self, "提取为 PDF", native_path(default),
+                                              "PDF 文件 (*.pdf)")
+        if not path:
+            return
+        path = native_path(path)
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            written, problems = pdfcore.export_pages(self.model.export_items(refs), path)
+        except pdfcore.PdfError as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "提取失败", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        self.settings.set("last_dir", os.path.dirname(path))
+        self.settings.save()
+        self._flash(f"已提取 {written} 页 → {os.path.basename(path)}")
+        if problems:
+            QMessageBox.warning(self, "提取时有问题", "\n".join(problems[:6]))
+
+    def save_as(self) -> None:
+        if not self.model.pages:
+            return
+        start = self.settings.get("last_dir") or ""
+        if self._saved_path:
+            default = self._saved_path
+        else:
+            infos = list(self.model.docs.values())
+            name = os.path.splitext(infos[0].name)[0] if infos else "合并"
+            folder = start or (os.path.dirname(infos[0].path) if infos and infos[0].path else "")
+            default = os.path.join(folder, f"{name}-合并.pdf")
+        dialog = SaveDialog(native_path(default), len(self.model.pages), self)
+        if dialog.exec() != SaveDialog.Accepted:
+            return
+        request = dialog.request()
+        path = native_path(request.path)      # 对话框无论给什么分隔符，落地一律用 \
+        items = self.model.export_items()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            written, problems = pdfcore.export_pages(items, path, request.options)
+        except pdfcore.PdfError as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+
+        self._saved_path = path
+        self._baseline = self._edit_count
+        self.settings.set("last_dir", os.path.dirname(path))
+        self.settings.save()
+        self._update_status()
+
+        extra = request.options.extra
+        notes = [f"已保存 {written} 页 → {os.path.basename(path)}"]
+        if extra.get("encrypted"):
+            if request.options.user_pw:
+                notes.append("已用打开密钥加密（AES-256）")
+            if extra.get("owner_generated"):
+                notes.append("编辑密钥自动生成，权限限制已生效")
+        elif extra.get("restriction_ignored"):
+            notes.append("未填密钥，权限限制不会生效")
+        if problems:
+            notes.append("有 " + str(len(problems)) + " 处问题：" + "、".join(problems[:3]))
+        self._flash(" · ".join(notes))
+
+    # ------------------------------------------------------------------ #
+    # 其它
+    # ------------------------------------------------------------------ #
+    def refresh_view(self) -> None:
+        """F5：丢掉位图重新渲染。页面显示不对时的兜底。"""
+        if not self.model.pages:
+            return
+        self.canvas.refresh_all()
+        self._flash("已重新渲染")
+        self._refresh_actions()
+
+    def toggle_theme(self) -> None:
+        new = "light" if self.theme_name == "dark" else "dark"
+        self.theme_name = new
+        self.settings.set("theme", new)
+        self.settings.save()
+        apply_palette(QApplication.instance(), new)
+        self._apply_icons()
+        self.canvas.apply_theme(new)
+        self._flash("已切换到" + ("浅色" if new == "light" else "深色") + "模式")
+
+    def show_about(self) -> None:
+        from .templates import templates_path
+        QMessageBox.about(
+            self, f"关于 {APP_NAME}",
+            f"<b>{APP_NAME} {__version__}</b><br>"
+            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、拼版、打印、加密。<br><br>"
+            f"配置文件目录：<br>{paths.config_dir()}<br><br>"
+            f"拼版模板：<br>{templates_path()}<br><br>"
+            "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+滚轮 缩放 · "
+            "Ctrl+B 标记密文 · Ctrl+R/Shift+R 旋转 · Del 删除页 · Ctrl+Z 撤销")
+
+    def _show_error(self, title: str, exc: Exception) -> None:
+        detail = traceback.format_exc(limit=3)
+        QMessageBox.critical(self, title, f"{exc}\n\n{detail}")
+
+    # ---- 拖放（窗口级，画布之外的区域） ----
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            files = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            self.open_files(files, -1)
+            event.acceptProposedAction()
+
+    # ------------------------------------------------------------------ #
+    # 窗口位置 / 大小
+    # ------------------------------------------------------------------ #
+    DEFAULT_SIZE = (1360, 880)
+    MIN_SIZE = (560, 400)
+    # 恢复位置时，至少要在这个屏幕上露出这么大一块，否则重新居中
+    MIN_VISIBLE = (140, 70)
+
+    def _restore_window(self, settings: Settings) -> None:
+        """恢复上次关闭时的位置和大小。
+
+        - 有完整记录（window_rect）且那块位置现在还在某块屏幕上 → 连位置一起恢复；
+        - 只有宽高（老配置）、或位置已经不在任何屏幕上（拔了副屏、分辨率变了）→ 只恢复大小并居中；
+        - 什么都没有 → 默认大小居中。
+        """
+        want = self._saved_rect(settings)
+        placed = False
+        if want is not None and settings.get("window_rect") and self._rect_visible(want):
+            self.setGeometry(want)
+            placed = True
+        elif want is not None:
+            self.resize(want.size())
+        else:
+            self.resize(*self.DEFAULT_SIZE)
+
+        if not placed:
+            self._pending_center = True
+
+        if bool(settings.get("window_maximized")):
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    def _saved_rect(self, settings: Settings) -> QRect | None:
+        rect = settings.get("window_rect")
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            try:
+                x, y, w, h = (int(v) for v in rect)
+            except (TypeError, ValueError):
+                x = y = w = h = -1
+            if w >= self.MIN_SIZE[0] and h >= self.MIN_SIZE[1]:
+                return QRect(x, y, w, h)
+        size = settings.get("window")
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            try:
+                w, h = int(size[0]), int(size[1])
+            except (TypeError, ValueError):
+                return None
+            if w >= self.MIN_SIZE[0] and h >= self.MIN_SIZE[1]:
+                return QRect(0, 0, w, h)
+        return None
+
+    def _rect_visible(self, rect: QRect) -> bool:
+        need_w, need_h = self.MIN_VISIBLE
+        for screen in QApplication.screens():
+            avail = screen.availableGeometry()
+            overlap = avail.intersected(rect)
+            if overlap.width() < need_w or overlap.height() < need_h:
+                continue
+            # 标题栏得能点到，不能整条缩在屏幕上方
+            if rect.top() < avail.top() - 2 or rect.top() > avail.bottom() - need_h:
+                continue
+            return True
+        return False
+
+    def _center_on_screen(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()      # 含标题栏和边框，按它算才是"看上去居中"
+        w, h = frame.width(), frame.height()
+        x = avail.left() + max(0, (avail.width() - w) // 2)
+        y = avail.top() + max(0, (avail.height() - h) // 2)
+        self.move(x, y)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        # 窗口没显示时拿不到标题栏高度，居中要等真正显示出来再算
+        if self._pending_center:
+            self._pending_center = False
+            self._center_on_screen()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # 和"关闭当前文档"同一套询问逻辑：保存/丢弃/取消
+        if self._ask_on_close and self.model.pages and not self.close_document():
+            event.ignore()
+            return
+        self._remember_window()
+        self.settings.save()
+        self.model.close_all()
+        super().closeEvent(event)
+
+    def _remember_window(self) -> None:
+        """最大化时记 normalGeometry（还原后的框），否则记当前框。"""
+        maximized = self.isMaximized() or self.isFullScreen()
+        geo = self.normalGeometry() if maximized else self.geometry()
+        if not geo.isValid() or geo.width() < self.MIN_SIZE[0]:
+            geo = self.geometry()
+        self.settings.set("window_rect", [geo.x(), geo.y(), geo.width(), geo.height()])
+        self.settings.set("window", [geo.width(), geo.height()])
+        self.settings.set("window_maximized", bool(self.isMaximized()))
