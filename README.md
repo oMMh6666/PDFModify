@@ -56,11 +56,11 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
 Windows 10 / 11，免安装：
 
-1. 到 [Releases](../../releases) 下载最新的 `PDFModify-x.y.z-win64.zip`；
-2. 解压到任意目录，双击 `PDFModify.exe`；
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify-2.0.0-win64.zip`（约 51MB，单文件 exe）；
+2. 解压到任意目录，双击 `PDFModify.exe`（单文件版首次启动会自解压到 `%TEMP%`，约 2~4 秒，之后快很多）；
 3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
 
-也可以自行打包（见下方「从源码构建」）。
+也可以自行打包（见下方「从源码构建」）；`build.py` 默认出目录版（启动更快），`build.py --single` 出单文件 exe。
 
 ## 快捷键
 
