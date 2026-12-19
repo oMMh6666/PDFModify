@@ -8,10 +8,11 @@ import sys
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
-                               QRadioButton, QSpinBox, QVBoxLayout)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QPushButton, QRadioButton, QScrollArea, QSpinBox, QVBoxLayout,
+                               QWidget)
 
 from . import pdfcore
 from .paths import native_path
@@ -21,7 +22,49 @@ from .templates import (UNNAMED, NupTemplate, PAPER_SIZES, ORDER_LABELS, SplitTe
                         unique_name)
 
 
-class PasswordDialog(QDialog):
+def _fit_dialog_to_screen(dlg: QDialog) -> None:
+    """高 DPI 缩放 / 小屏时，把对话框收进当前屏幕可用区域（不压到任务栏下面）。"""
+    screen = dlg.screen() or QApplication.primaryScreen()
+    if screen is None:
+        return
+    avail = screen.availableGeometry()
+    frame = dlg.frameGeometry()
+    extra_w = max(0, frame.width() - dlg.width())
+    extra_h = max(0, frame.height() - dlg.height())
+    max_w = max(dlg.minimumWidth(), avail.width() - extra_w)
+    max_h = max(200, avail.height() - extra_h)
+    new_w = min(dlg.width(), max_w)
+    new_h = min(dlg.height(), max_h)
+    if new_w != dlg.width() or new_h != dlg.height():
+        dlg.resize(new_w, new_h)
+        frame = dlg.frameGeometry()
+    dx = dy = 0
+    if frame.left() < avail.left():
+        dx = avail.left() - frame.left()
+    elif frame.right() > avail.right():
+        dx = avail.right() - frame.right()
+    if frame.top() < avail.top():
+        dy = avail.top() - frame.top()
+    elif frame.bottom() > avail.bottom():
+        dy = avail.bottom() - frame.bottom()
+    if dx or dy:
+        dlg.move(dlg.x() + dx, dlg.y() + dy)
+
+
+class FitDialog(QDialog):
+    """显示时自动收进屏幕可用区域的对话框基类。"""
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        # 带滚动区的对话框，Qt 给的 sizeHint 只是滚动区的默认小高度；
+        # 屏幕够大时先撑到内容自然高度（不出现多余滚动条），再由下面收进屏幕。
+        preferred_h = getattr(self, "_preferred_height", 0)
+        if preferred_h:
+            self.resize(max(self.width(), self.minimumWidth()), preferred_h)
+        super().showEvent(event)
+        _fit_dialog_to_screen(self)
+
+
+class PasswordDialog(FitDialog):
     """打开加密 PDF 时输入密码。"""
 
     def __init__(self, filename: str, parent=None) -> None:
@@ -67,7 +110,7 @@ class SaveRequest:
     options: pdfcore.SaveOptions
 
 
-class SaveDialog(QDialog):
+class SaveDialog(FitDialog):
     """保存/导出：目标路径 + 打开密钥 + 编辑密钥（都是明文两行）。"""
 
     def __init__(self, default_path: str, page_count: int, parent=None) -> None:
@@ -160,7 +203,7 @@ class SaveDialog(QDialog):
         super().accept()
 
 
-class NupDialog(QDialog):
+class NupDialog(FitDialog):
     """拼版（N-up）：选模板 → 参数自动回填 → 可直接改了保存回模板或另存新模板。"""
 
     def __init__(self, templates: list[NupTemplate], selected: int, total: int,
@@ -174,9 +217,22 @@ class NupDialog(QDialog):
         self._path = templates_path_override or templates_path()
         self._loading = False
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 16)
+        # 内容放进可滚动区域、底部按钮固定：高 DPI 缩放（如 150%/200%）下屏幕逻辑高度
+# 变小时窗口自动收进屏幕，参数区可上下滚动，确定/取消始终可见。
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea(self)
+        scroll.setObjectName("dialogScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(20, 18, 20, 10)
         layout.setSpacing(11)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
         title = QLabel("把多页缩小后排到一张纸上")
         title.setObjectName("title")
@@ -368,10 +424,15 @@ class NupDialog(QDialog):
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer = QWidget()
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(20, 6, 20, 16)
+        footer_layout.addWidget(buttons)
+        outer.addWidget(footer, 0)
 
         self._reload_combo()
         self._refresh()
+        self._preferred_height = body.sizeHint().height() + footer.sizeHint().height() + 6
 
     # ---- 模板列表 ----
     def _reload_combo(self, select_id: str | None = None) -> None:
@@ -530,7 +591,7 @@ class NupDialog(QDialog):
             pass
 
 
-class SplitDialog(QDialog):
+class SplitDialog(FitDialog):
     """拆分页面（拼版的反向）：把一页按模板的行列切成多张，可选重合度。
 
     模板与拼版模板同构（行列 / 外边距 / 间距），另加重合度；存在 config/split_templates.json。
@@ -549,9 +610,21 @@ class SplitDialog(QDialog):
         self._path = templates_path_override or split_templates_path()
         self._loading = False
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 16)
+        # 与拼版对话框一致：内容可滚动、按钮固定，缩放后窗口不超过屏幕可用高度。
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea(self)
+        scroll.setObjectName("dialogScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(20, 18, 20, 10)
         layout.setSpacing(11)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
         title = QLabel("把一页按行列切成多张页面（拼版的反向）")
         title.setObjectName("title")
@@ -726,10 +799,15 @@ class SplitDialog(QDialog):
         self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
+        footer = QWidget()
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(20, 6, 20, 16)
+        footer_layout.addWidget(self.buttons)
+        outer.addWidget(footer, 0)
 
         self._reload_combo()
         self._refresh()
+        self._preferred_height = body.sizeHint().height() + footer.sizeHint().height() + 6
 
     # ---- 模板列表 ----
     def _reload_combo(self, select_id: str | None = None) -> None:

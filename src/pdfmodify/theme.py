@@ -217,6 +217,8 @@ def stylesheet(theme: str) -> str:
     QLabel#searchTag {{ font-weight: 600; }}
     QLabel#searchHint {{ color: {c['warn']}; font-weight: 600; }}
     QLabel#searchCount {{ color: {c['text_dim']}; }}
+    QScrollArea#dialogScroll {{ background: transparent; border: none; }}
+    QScrollArea#dialogScroll > QWidget > QWidget {{ background: transparent; }}
     QToolTip {{
         background: {c['panel_alt']};
         color: {c['text']};

@@ -41,6 +41,12 @@ class MainWindow(QMainWindow):
         self._baseline = 0
         self._ask_on_close = True
         self._pending_center = False
+        self._screen_hooked = False
+        self.toolbar: QToolBar | None = None
+        self._toolbar_compact = False
+        self._toolbar_busy = False
+        self._toolbar_layout_pending = False
+        self._toolbar_icon_only_actions: tuple[QAction, ...] = ()
         self._templates = templates.load_templates()
         self._icon_map: dict[QAction, str] = {}
         self.search_engine = SearchEngine(self.model)
@@ -368,6 +374,7 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar(self) -> None:
         bar = QToolBar("主工具栏", self)
+        self.toolbar = bar
         bar.setMovable(False)
         bar.setIconSize(QSize(24, 24))
         bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -395,11 +402,46 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_fit_page)
 
         # 图标本身就够清楚的按钮只用图标，省横向空间
-        for act in (self.act_rot_left, self.act_rot_right, self.act_delete,
-                    self.act_zoom_in, self.act_zoom_out, self.act_fit_page):
+        self._toolbar_icon_only_actions = (self.act_rot_left, self.act_rot_right, self.act_delete,
+                                           self.act_zoom_in, self.act_zoom_out, self.act_fit_page)
+        for act in self._toolbar_icon_only_actions:
             button = bar.widgetForAction(act)
             if button is not None:
                 button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        # 窗口变窄 / 高 DPI 缩放下逻辑像素变少时，自动把带文字的按钮收成纯图标，
+        # 避免常用按钮被挤进工具栏末尾的 » 溢出菜单（提示里都有名称和快捷键）。
+        bar.installEventFilter(self)
+        self._schedule_toolbar_layout()
+
+    def _schedule_toolbar_layout(self) -> None:
+        if self._toolbar_layout_pending:
+            return
+        self._toolbar_layout_pending = True
+        QTimer.singleShot(0, self._update_toolbar_layout)
+
+    def _update_toolbar_layout(self) -> None:
+        """按工具栏当前宽度在「图标+文字」和「纯图标」之间自适应。"""
+        self._toolbar_layout_pending = False
+        bar = self.toolbar
+        if bar is None or self._toolbar_busy:
+            return
+        width = bar.width()
+        if width <= 0:
+            return
+        self._toolbar_busy = True
+        try:
+            # 先按完整文字模式量一次需要多宽
+            bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            for act in self._toolbar_icon_only_actions:
+                button = bar.widgetForAction(act)
+                if button is not None:
+                    button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            compact = bar.sizeHint().width() > width
+            if compact:
+                bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            self._toolbar_compact = compact
+        finally:
+            self._toolbar_busy = False
 
     def _build_menus(self) -> None:
         menubar = self.menuBar()
@@ -719,6 +761,8 @@ class MainWindow(QMainWindow):
             self._search_timer.start(0)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "toolbar", None) and event.type() in (QEvent.Resize, QEvent.Show):
+            self._schedule_toolbar_layout()
         if obj is self.search_input and event.type() == QEvent.KeyPress:
             key = event.key()
             if key == Qt.Key_Escape:
@@ -1379,12 +1423,66 @@ class MainWindow(QMainWindow):
         y = avail.top() + max(0, (avail.height() - h) // 2)
         self.move(x, y)
 
+    def _fit_window_to_screen(self) -> None:
+        """缩放/小屏下，把窗口收进当前屏幕的可用区域（任务栏之上）。
+
+        高 DPI（125%/150%/175%/200%）时逻辑像素变少，100% 下保存的窗口大小
+        或默认 1360×880 可能比当前可用桌面还大；这里按「标题栏 + 边框」占用的
+        额外尺寸把窗口缩到刚好放得下，并把整个外框挪回可用区域里。
+        offscreen 测试平台的虚拟屏固定只有 800×800，会误伤测试里手动设置的
+        1360 宽布局，所以跳过（真实 Windows 上不会走 offscreen）。
+        """
+        if QApplication.platformName() == "offscreen":
+            return
+        if self.isMaximized() or self.isFullScreen():
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()
+        extra_w = max(0, frame.width() - self.width())
+        extra_h = max(0, frame.height() - self.height())
+        max_w = max(self.MIN_SIZE[0], avail.width() - extra_w)
+        max_h = max(self.MIN_SIZE[1], avail.height() - extra_h)
+        new_w = max(self.MIN_SIZE[0], min(self.width(), max_w))
+        new_h = max(self.MIN_SIZE[1], min(self.height(), max_h))
+        if new_w != self.width() or new_h != self.height():
+            self.resize(new_w, new_h)
+        frame = self.frameGeometry()
+        dx = dy = 0
+        if frame.left() < avail.left():
+            dx = avail.left() - frame.left()
+        elif frame.right() > avail.right():
+            dx = avail.right() - frame.right()
+        if frame.top() < avail.top():
+            dy = avail.top() - frame.top()
+        elif frame.bottom() > avail.bottom():
+            dy = avail.bottom() - frame.bottom()
+        if dx or dy:
+            self.move(self.x() + dx, self.y() + dy)
+        self._schedule_toolbar_layout()
+
+    def _on_screen_changed(self, _screen=None) -> None:
+        # 窗口被拖到另一块（缩放比例不同的）屏幕后，尺寸可能超出那块屏幕，重新收一遍
+        QTimer.singleShot(0, self._fit_window_to_screen)
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         # 窗口没显示时拿不到标题栏高度，居中要等真正显示出来再算
-        if self._pending_center:
+        pending = self._pending_center
+        if pending:
             self._pending_center = False
+            self._fit_window_to_screen()
             self._center_on_screen()
+        else:
+            self._fit_window_to_screen()
+        self._schedule_toolbar_layout()
+        if not self._screen_hooked:
+            handle = self.windowHandle()
+            if handle is not None:
+                handle.screenChanged.connect(self._on_screen_changed)
+                self._screen_hooked = True
 
     def closeEvent(self, event) -> None:  # noqa: N802
         # 和"关闭当前文档"同一套询问逻辑：保存/丢弃/取消
