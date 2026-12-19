@@ -1,8 +1,34 @@
-"""深色/浅色主题。深色为交付默认（config/settings.json 里 theme 可切换）。"""
+"""深色/浅色主题：自动跟随系统（Windows 的 设置 → 个性化 → 颜色 → 选择模式：深色/浅色）。
+
+不提供手动切换，也不存配置项；系统是深色就是深色，系统是浅色就是浅色。
+"""
 
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtGui import QColor, QPalette
+
+
+def system_theme() -> str:
+    """系统当前的深浅色：'light' 或 'dark'。
+
+    Windows 10/11：HKCU\\...\\Themes\\Personalize\\AppsUseLightTheme（0 = 深色，1 = 浅色）。
+    读不到（非 Windows / 键被删）时退回深色。
+    """
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                apps_light = winreg.QueryValueEx(key, "AppsUseLightTheme")[0]
+            return "light" if int(apps_light) else "dark"
+        except (OSError, ValueError):
+            pass
+    return "dark"
 
 DARK = {
     "bg": "#17181A",

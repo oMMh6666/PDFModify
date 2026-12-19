@@ -24,7 +24,7 @@ from typing import NamedTuple, Sequence
 
 import fitz  # PyMuPDF
 
-from .templates import NupTemplate
+from .templates import NupTemplate, SplitTemplate
 
 _LOG = logging.getLogger(__name__)
 
@@ -533,6 +533,55 @@ def build_nup_document(template: NupTemplate, items: Sequence[ExportItem],
                     pass
         sheets += 1
     return out, sheets
+
+
+# --------------------------------------------------------------------------- #
+# 拆分（拼版的反向操作）：一页按模板的行列切成多张页
+# --------------------------------------------------------------------------- #
+def build_split_document(template: SplitTemplate, items: Sequence[ExportItem],
+                         *, auto_rotate: bool = True) -> tuple[fitz.Document, list[int]]:
+    """把 items 里每一页按模板切成多张页，返回 (新文档, 每页拆出的张数列表)。
+
+    做法：源页先在临时副本上把 /Rotate 和用户旋转烘焙掉（remove_rotation），
+    此时 temp 页的坐标系 == 用户看到的视觉坐标；再在页面范围内按行列取块 clip，
+    每块开一张同尺寸的新页，show_pdf_page(clip=...) 把该区域原样搬过去——
+    矢量文字仍然是文字（可搜索/可复制），不是截图。
+
+    某页放不下（边距/间距太大，tile_rects 返回空）时该页拆出 0 张，由调用方提示。
+    """
+    tpl = template.sanitized()
+    out = fitz.open()
+    counts: list[int] = []
+    for item in items:
+        if not doc_is_open(item.src) or not (0 <= item.page_no < item.src.page_count):
+            counts.append(0)
+            continue
+        temp = fitz.open()
+        made = 0
+        try:
+            temp.insert_pdf(item.src, from_page=item.page_no, to_page=item.page_no)
+            tpage = temp[0]
+            rot = (int(item.rotate) % 360 // 90) * 90
+            if rot:
+                tpage.set_rotation((tpage.rotation + rot) % 360)
+            if tpage.rotation:
+                tpage.remove_rotation()
+                tpage = temp.reload_page(tpage)      # remove_rotation 后必须重取页对象
+            rect = tpage.rect
+            for (x0, y0, x1, y1) in tpl.tile_rects(rect.width, rect.height):
+                w, h = x1 - x0, y1 - y0
+                if w <= 1.0 or h <= 1.0:
+                    continue
+                page = out.new_page(width=w, height=h)
+                page.show_pdf_page(fitz.Rect(0, 0, w, h), temp, 0,
+                                   clip=fitz.Rect(x0, y0, x1, y1), keep_proportion=False)
+                made += 1
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("拆页失败 page=%d: %s", item.page_no, exc)
+        finally:
+            close_quietly(temp)
+        counts.append(made)
+    return out, counts
 
 
 def _needs_rotation(src_rect: "fitz.Rect", cell: "fitz.Rect", fit: str) -> bool:

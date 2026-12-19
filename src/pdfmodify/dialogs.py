@@ -9,14 +9,16 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
                                QRadioButton, QSpinBox, QVBoxLayout)
 
 from . import pdfcore
 from .paths import native_path
-from .templates import (UNNAMED, NupTemplate, PAPER_SIZES, ORDER_LABELS, default_templates,
-                        save_templates, templates_path, unique_id, unique_name)
+from .templates import (UNNAMED, NupTemplate, PAPER_SIZES, ORDER_LABELS, SplitTemplate,
+                        default_split_templates, default_templates, save_split_templates,
+                        save_templates, split_templates_path, templates_path, unique_id,
+                        unique_name)
 
 
 class PasswordDialog(QDialog):
@@ -520,6 +522,362 @@ class NupDialog(QDialog):
         try:
             if not os.path.isfile(self._path):
                 save_templates(self._templates, self._path)
+            if sys.platform.startswith("win"):
+                os.startfile(self._path)  # noqa: S606
+            else:
+                subprocess.Popen(["xdg-open", self._path])  # noqa: S603,S607
+        except OSError:
+            pass
+
+
+class SplitDialog(QDialog):
+    """拆分页面（拼版的反向）：把一页按模板的行列切成多张，可选重合度。
+
+    模板与拼版模板同构（行列 / 外边距 / 间距），另加重合度；存在 config/split_templates.json。
+    选中模板 → 参数自动回填；改完可「保存到模板」或「另存为新模板」（默认名"未命名"）。
+    """
+
+    def __init__(self, templates_list: list[SplitTemplate], sizes_selected: list[tuple[float, float]],
+                 sizes_all: list[tuple[float, float]], parent=None,
+                 templates_path_override: str | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("拆分页面（把一页按行列切成多张）")
+        self.setMinimumWidth(620)
+        self._templates = [t.sanitized() for t in templates_list] or default_split_templates()
+        self._sizes_selected = list(sizes_selected)
+        self._sizes_all = list(sizes_all)
+        self._path = templates_path_override or split_templates_path()
+        self._loading = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(11)
+
+        title = QLabel("把一页按行列切成多张页面（拼版的反向）")
+        title.setObjectName("title")
+        layout.addWidget(title)
+
+        # ---- 模板选择 + 模板操作 ----
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("模板"))
+        self.combo = QComboBox()
+        self.combo.setMinimumWidth(220)
+        self.combo.currentIndexChanged.connect(self._on_template_changed)
+        top.addWidget(self.combo, 1)
+        self.btn_save = QPushButton("保存到模板")
+        self.btn_save.setToolTip("把下面改过的参数写回当前选中的模板")
+        self.btn_save.clicked.connect(self._save_current)
+        top.addWidget(self.btn_save)
+        self.btn_save_as = QPushButton("另存为新模板…")
+        self.btn_save_as.setToolTip("用当前参数新建一个模板，默认名字是“未命名”")
+        self.btn_save_as.clicked.connect(self._save_as_new)
+        top.addWidget(self.btn_save_as)
+        layout.addLayout(top)
+
+        # ---- 参数区 ----
+        params = QGroupBox("模板参数")
+        grid = QGridLayout(params)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        grid.setContentsMargins(12, 10, 12, 10)
+
+        self.edit_name = QLineEdit()
+        self.edit_name.setPlaceholderText("模板名字")
+        self.edit_name.setMaximumWidth(260)
+        self.edit_name.textChanged.connect(self._refresh)
+        grid.addWidget(QLabel("名称"), 0, 0)
+        grid.addWidget(self.edit_name, 0, 1, 1, 2)
+
+        self.spin_cols = QSpinBox()
+        self.spin_cols.setRange(1, 12)
+        self.spin_cols.setFixedWidth(80)
+        self.spin_cols.valueChanged.connect(self._refresh)
+        grid.addWidget(QLabel("列数"), 1, 0)
+        grid.addWidget(self.spin_cols, 1, 1)
+
+        self.spin_rows = QSpinBox()
+        self.spin_rows.setRange(1, 12)
+        self.spin_rows.setFixedWidth(80)
+        self.spin_rows.valueChanged.connect(self._refresh)
+        grid.addWidget(QLabel("行数"), 1, 2)
+        grid.addWidget(self.spin_rows, 1, 3)
+
+        self.spin_margin = QDoubleSpinBox()
+        self.spin_margin.setRange(0.0, 60.0)
+        self.spin_margin.setSingleStep(1.0)
+        self.spin_margin.setDecimals(1)
+        self.spin_margin.setSuffix(" mm")
+        self.spin_margin.setFixedWidth(130)
+        self.spin_margin.setToolTip("先去掉页面四周这么宽的外边距，再开始分格（拼版时的外边距）")
+        self.spin_margin.valueChanged.connect(self._refresh)
+        grid.addWidget(QLabel("外边距"), 1, 4)
+        grid.addWidget(self.spin_margin, 1, 5)
+
+        self.spin_gap_x = QDoubleSpinBox()
+        self.spin_gap_x.setRange(0.0, 60.0)
+        self.spin_gap_x.setSingleStep(1.0)
+        self.spin_gap_x.setDecimals(1)
+        self.spin_gap_x.setSuffix(" mm")
+        self.spin_gap_x.setFixedWidth(100)
+        self.spin_gap_x.setToolTip("相邻格子之间的缝（拼版时的格子间距），切的时候跳过这条缝")
+        self.spin_gap_x.valueChanged.connect(self._refresh)
+        self.spin_gap_y = QDoubleSpinBox()
+        self.spin_gap_y.setRange(0.0, 60.0)
+        self.spin_gap_y.setSingleStep(1.0)
+        self.spin_gap_y.setDecimals(1)
+        self.spin_gap_y.setSuffix(" mm")
+        self.spin_gap_y.setFixedWidth(100)
+        self.spin_gap_y.setToolTip("相邻格子之间的缝（拼版时的格子间距），切的时候跳过这条缝")
+        self.spin_gap_y.valueChanged.connect(self._refresh)
+        grid.addWidget(QLabel("格子间距"), 2, 0)
+        grid.addWidget(QLabel("横"), 2, 1)
+        grid.addWidget(self.spin_gap_x, 2, 2)
+        grid.addWidget(QLabel("纵"), 2, 3)
+        grid.addWidget(self.spin_gap_y, 2, 4)
+
+        self.spin_ov_x = QDoubleSpinBox()
+        self.spin_ov_x.setRange(0.0, 60.0)
+        self.spin_ov_x.setSingleStep(1.0)
+        self.spin_ov_x.setDecimals(1)
+        self.spin_ov_x.setSuffix(" mm")
+        self.spin_ov_x.setFixedWidth(100)
+        self.spin_ov_x.setToolTip("相邻两张之间多包含的重叠宽度（0 = 不重叠）；拼起来对齐用")
+        self.spin_ov_x.valueChanged.connect(self._refresh)
+        self.spin_ov_y = QDoubleSpinBox()
+        self.spin_ov_y.setRange(0.0, 60.0)
+        self.spin_ov_y.setSingleStep(1.0)
+        self.spin_ov_y.setDecimals(1)
+        self.spin_ov_y.setSuffix(" mm")
+        self.spin_ov_y.setFixedWidth(100)
+        self.spin_ov_y.setToolTip("相邻两张之间多包含的重叠宽度（0 = 不重叠）；拼起来对齐用")
+        self.spin_ov_y.valueChanged.connect(self._refresh)
+        grid.addWidget(QLabel("重合度"), 3, 0)
+        grid.addWidget(QLabel("横"), 3, 1)
+        grid.addWidget(self.spin_ov_x, 3, 2)
+        grid.addWidget(QLabel("纵"), 3, 3)
+        grid.addWidget(self.spin_ov_y, 3, 4)
+        grid.setColumnStretch(6, 1)
+        layout.addWidget(params)
+
+        flags = QHBoxLayout()
+        hint = QLabel("重合度 = 相邻两张实际重叠的宽度；0 即刚好切成 cols×rows 等份")
+        hint.setObjectName("hint")
+        flags.addWidget(hint)
+        flags.addStretch(1)
+        btn_revert = QPushButton("还原")
+        btn_revert.setToolTip("放弃改动，回到所选模板保存时的参数")
+        btn_revert.clicked.connect(self._revert)
+        flags.addWidget(btn_revert)
+        btn_json = QPushButton("打开模板文件…")
+        btn_json.setToolTip("用记事本打开 config/split_templates.json")
+        btn_json.clicked.connect(self._open_templates)
+        flags.addWidget(btn_json)
+        layout.addLayout(flags)
+
+        self.summary = QLabel("")
+        self.summary.setObjectName("hint")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        self.status = QLabel("")
+        self.status.setObjectName("hint")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        # ---- 拆哪些页 / 结果怎么放 ----
+        scope_row = QHBoxLayout()
+        scope = QGroupBox("拆哪些页")
+        scope_layout = QVBoxLayout(scope)
+        selected = len(self._sizes_selected)
+        total = len(self._sizes_all)
+        self.radio_selected = QRadioButton(f"选中的 {selected} 页")
+        self.radio_all = QRadioButton(f"全部 {total} 页")
+        if selected <= 0:
+            self.radio_selected.setEnabled(False)
+            self.radio_all.setChecked(True)
+        else:
+            self.radio_selected.setChecked(True)
+        self.radio_selected.toggled.connect(self._refresh)
+        scope_layout.addWidget(self.radio_selected)
+        scope_layout.addWidget(self.radio_all)
+        scope_row.addWidget(scope, 1)
+
+        output = QGroupBox("结果怎么放")
+        out_layout = QVBoxLayout(output)
+        self.radio_replace = QRadioButton("在当前位置替换原页（推荐）")
+        self.radio_file = QRadioButton("单独另存为新 PDF 文件")
+        self.radio_replace.setChecked(True)
+        self.radio_replace.toggled.connect(self._refresh)
+        out_layout.addWidget(self.radio_replace)
+        out_layout.addWidget(self.radio_file)
+        scope_row.addWidget(output, 1)
+        layout.addLayout(scope_row)
+
+        self.result_label = QLabel("")
+        self.result_label.setObjectName("hint")
+        self.result_label.setWordWrap(True)
+        layout.addWidget(self.result_label)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.btn_ok = self.buttons.button(QDialogButtonBox.Ok)
+        self.btn_ok.setText("开始拆分")
+        self.btn_ok.setObjectName("primary")
+        self.buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self._reload_combo()
+        self._refresh()
+
+    # ---- 模板列表 ----
+    def _reload_combo(self, select_id: str | None = None) -> None:
+        self._loading = True
+        self.combo.clear()
+        for tpl in self._templates:
+            self.combo.addItem(tpl.label(), tpl.id)
+        index = 0
+        if select_id:
+            for i, tpl in enumerate(self._templates):
+                if tpl.id == select_id:
+                    index = i
+                    break
+        self.combo.setCurrentIndex(index)
+        self._loading = False
+        self._fill_form(self._templates[index])
+
+    def _current_index(self) -> int:
+        return max(0, min(len(self._templates) - 1, self.combo.currentIndex()))
+
+    def _on_template_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        self._fill_form(self._templates[self._current_index()])
+        self.status.setText("")
+
+    def _fill_form(self, tpl: SplitTemplate) -> None:
+        """选中模板 → 参数全部回填。"""
+        self._loading = True
+        self.edit_name.setText(tpl.name)
+        self.spin_cols.setValue(int(tpl.cols))
+        self.spin_rows.setValue(int(tpl.rows))
+        self.spin_margin.setValue(float(tpl.margin_mm))
+        self.spin_gap_x.setValue(float(tpl.gap_x_mm))
+        self.spin_gap_y.setValue(float(tpl.gap_y_mm))
+        self.spin_ov_x.setValue(float(tpl.overlap_x_mm))
+        self.spin_ov_y.setValue(float(tpl.overlap_y_mm))
+        self._loading = False
+        self._refresh()
+
+    def edited_template(self) -> SplitTemplate:
+        """把界面上的参数读成一个拆分模板对象（id 用当前选中模板的 id）。"""
+        base = self._templates[self._current_index()]
+        tpl = SplitTemplate(
+            id=base.id,
+            name=self.edit_name.text().strip() or base.name or UNNAMED,
+            cols=self.spin_cols.value(),
+            rows=self.spin_rows.value(),
+            margin_mm=self.spin_margin.value(),
+            gap_x_mm=self.spin_gap_x.value(),
+            gap_y_mm=self.spin_gap_y.value(),
+            overlap_x_mm=self.spin_ov_x.value(),
+            overlap_y_mm=self.spin_ov_y.value(),
+        )
+        return tpl.sanitized()
+
+    def template(self) -> SplitTemplate:
+        return self.edited_template()
+
+    def _is_modified(self) -> bool:
+        return self.edited_template() != self._templates[self._current_index()].sanitized()
+
+    # ---- 保存 ----
+    def _persist(self) -> bool:
+        ok = save_split_templates(self._templates, self._path)
+        if not ok:
+            self.status.setText("保存失败：无法写入模板文件")
+        return ok
+
+    def _save_current(self) -> None:
+        index = self._current_index()
+        tpl = self.edited_template()
+        tpl.name = unique_name(tpl.name, self._templates, skip_id=tpl.id)
+        self._templates[index] = tpl
+        if not self._persist():
+            return
+        self._reload_combo(select_id=tpl.id)
+        self.status.setText(f"已保存到模板「{tpl.name}」")
+
+    def _ask_new_name(self, suggested: str) -> tuple[str, bool]:
+        """问新模板名字（单独拎出来，方便自检脚本替换掉弹窗）。"""
+        return QInputDialog.getText(self, "另存为新模板", "新模板的名字：",
+                                    QLineEdit.Normal, suggested)
+
+    def _save_as_new(self) -> None:
+        name, ok = self._ask_new_name(UNNAMED)
+        if not ok:
+            return
+        base = self.edited_template()
+        base.name = unique_name(name, self._templates)
+        base.id = unique_id(base.name, self._templates)
+        self._templates.append(base)
+        if not self._persist():
+            self._templates.pop()
+            return
+        self._reload_combo(select_id=base.id)
+        self.status.setText(f"已另存为新模板「{base.name}」")
+
+    def _revert(self) -> None:
+        self._fill_form(self._templates[self._current_index()])
+        self.status.setText("已还原为模板保存时的参数")
+
+    # ---- 状态 ----
+    def use_selected(self) -> bool:
+        return self.radio_selected.isChecked() and self.radio_selected.isEnabled()
+
+    def replace_in_place(self) -> bool:
+        return self.radio_replace.isChecked()
+
+    def scope_sizes(self) -> list[tuple[float, float]]:
+        return self._sizes_selected if self.use_selected() else self._sizes_all
+
+    def _refresh(self) -> None:
+        if self._loading:
+            return
+        tpl = self.edited_template()
+        sizes = self.scope_sizes()
+        first = sizes[0] if sizes else None
+        self.summary.setText(tpl.summary(first[0] if first else None, first[1] if first else None))
+
+        total_tiles = 0
+        bad = 0
+        for w, h in sizes:
+            tiles = tpl.tile_rects(w, h)
+            if tiles:
+                total_tiles += len(tiles)
+            else:
+                bad += 1
+        count = len(sizes)
+        modified = "" if not self._is_modified() else "　·　参数已改动（可保存到模板）"
+        if count and bad == count:
+            self.result_label.setText(
+                "边距/间距太大，这些页面放不下 " + f"{tpl.cols}×{tpl.rows} 的格子，请调小外边距或间距")
+        else:
+            text = (f"{count} 页 → 每页 {tpl.cols}×{tpl.rows} = {tpl.capacity} 张 → 共 {total_tiles} 张"
+                    + ("" if self.replace_in_place() else "（另存为新文件）") + modified)
+            if tpl.overlap_x_mm > 0 or tpl.overlap_y_mm > 0:
+                text += f"　·　相邻页重叠 横 {tpl.overlap_x_mm:g}mm / 纵 {tpl.overlap_y_mm:g}mm"
+            if bad:
+                text += f"；有 {bad} 页放不下会被跳过"
+            self.result_label.setText(text)
+        self.btn_ok.setEnabled(bool(total_tiles))
+        self.btn_save.setEnabled(self._is_modified())
+
+    def _open_templates(self) -> None:
+        try:
+            if not os.path.isfile(self._path):
+                save_split_templates(self._templates, self._path)
             if sys.platform.startswith("win"):
                 os.startfile(self._path)  # noqa: S606
             else:

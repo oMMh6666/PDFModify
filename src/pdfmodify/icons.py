@@ -138,6 +138,15 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
             for y in (12, 34):
                 painter.drawRect(QRectF(x, y, 18, 18))
 
+    elif name == "split":
+        # 一张纸 + 中间虚线切缝（把一页按行列切成多张）
+        painter.drawRect(QRectF(13, 10, 38, 44))
+        cut = _pen(color, 3.2)
+        cut.setStyle(Qt.DashLine)
+        painter.setPen(cut)
+        painter.drawLine(QPointF(32, 11), QPointF(32, 53))
+        painter.drawLine(QPointF(14, 32), QPointF(50, 32))
+
     elif name == "print":
         # 上方纸页 + 机身 + 下方出纸托盘
         painter.drawRect(QRectF(22, 10, 20, 18))
@@ -170,16 +179,6 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawLine(QPointF(30, 34), QPointF(52, 34))
         painter.drawLine(QPointF(44, 26), QPointF(52, 34))
         painter.drawLine(QPointF(44, 42), QPointF(52, 34))
-
-    elif name == "theme":
-        painter.drawEllipse(QRectF(12, 12, 40, 40))
-        path = QPainterPath()
-        path.moveTo(32, 12)
-        path.arcTo(QRectF(12, 12, 40, 40), 90, -180)
-        path.closeSubpath()
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(color))
-        painter.drawPath(path)
 
     elif name == "about":
         painter.drawEllipse(QRectF(12, 12, 40, 40))

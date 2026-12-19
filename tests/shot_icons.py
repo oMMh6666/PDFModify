@@ -15,7 +15,7 @@ app = QApplication(sys.argv)
 out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots")
 
 names = ["undo", "redo", "rotate_left", "rotate_right", "open", "save", "print", "delete",
-         "extract", "nup", "redact", "zoom_in", "zoom_out", "fit", "theme", "about"]
+         "extract", "nup", "split", "redact", "zoom_in", "zoom_out", "fit", "about"]
 cell, pad = 110, 12
 cols = 5
 rows = (len(names) + cols - 1) // cols

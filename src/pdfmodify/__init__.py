@@ -1,4 +1,4 @@
-"""PDFModify —— 轻量 PDF 拼装/标密工具。
+"""PDFModify —— 轻量 PDF 拼装 / 拆分 / 标密工具。
 
 包内分层：
     paths / settings / templates   配置层（config 目录，用户可直接用记事本改）
@@ -9,5 +9,5 @@
     dialogs / mainwindow          界面
 """
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 APP_NAME = "PDFModify"

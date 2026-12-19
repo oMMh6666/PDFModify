@@ -12,22 +12,22 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBox
                                QLabel, QMainWindow, QMessageBox, QPushButton, QToolBar,
                                QVBoxLayout, QWidget)
 
-from . import APP_NAME, __version__, paths, pdfcore, templates
+from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
 from .canvas import Canvas
-from .dialogs import NupDialog, PasswordDialog, SaveDialog
+from .dialogs import NupDialog, PasswordDialog, SaveDialog, SplitDialog
 from .icons import app_icon, make_icon
 from .model import Model
 from .paths import native_path
 from .render import pixmap_to_qimage
 from .settings import Settings
-from .theme import apply_palette
+from .theme import apply_palette, system_theme
 
 
 class MainWindow(QMainWindow):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
-        self.theme_name = str(settings.get("theme") or "dark")
+        self.theme_name = system_theme()   # 深浅色自动跟随系统，没有手动切换
         self.model = Model(self)
         self._saved_path: str = ""
         self._edit_count = 0
@@ -60,6 +60,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_menus()
         self._build_statusbar()
+        self._refresh_assoc_action()
 
         self.canvas.selectionChanged.connect(self._on_selection_changed)
         self.canvas.zoomChanged.connect(self._on_zoom_changed)
@@ -143,6 +144,14 @@ class MainWindow(QMainWindow):
         self.act_nup.setShortcut("Ctrl+M")
         self.act_nup.triggered.connect(self.nup)
 
+        self.act_split = QAction("拆分页面", self)
+        self.act_split.setShortcut("Ctrl+Shift+M")
+        self.act_split.triggered.connect(self.split_pages)
+
+        # 关联 PDF：只在「文件」菜单里（不提醒、不强制），文案随系统关联状态动态变
+        self.act_assoc = QAction("关联 PDF 打开（未关联）", self)
+        self.act_assoc.triggered.connect(self.toggle_pdf_association)
+
         self.act_rot_left = QAction("左转 90°", self)
         self.act_rot_left.setShortcut("Ctrl+Shift+R")
         self.act_rot_left.triggered.connect(lambda: self.rotate(-90))
@@ -190,10 +199,6 @@ class MainWindow(QMainWindow):
         self.act_fit_width.setShortcut("Ctrl+9")
         self.act_fit_width.triggered.connect(self.canvas.fit_width)
 
-        self.act_theme = QAction("深色/浅色", self)
-        self.act_theme.setShortcut("Ctrl+T")
-        self.act_theme.triggered.connect(self.toggle_theme)
-
         self.act_refresh = QAction("重新渲染", self)
         self.act_refresh.setShortcut("F5")
         self.act_refresh.setToolTip("重新渲染所有页面（F5）——页面显示异常时用")
@@ -211,10 +216,11 @@ class MainWindow(QMainWindow):
                           (self.act_print, "print"),
                           (self.act_rot_left, "rotate_left"), (self.act_rot_right, "rotate_right"),
                           (self.act_delete, "delete"), (self.act_nup, "nup"),
+                          (self.act_split, "split"),
                           (self.act_extract, "extract"), (self.act_redact, "redact"),
                           (self.act_undo, "undo"), (self.act_redo, "redo"),
                           (self.act_zoom_in, "zoom_in"), (self.act_zoom_out, "zoom_out"),
-                          (self.act_fit_page, "fit"), (self.act_theme, "theme"),
+                          (self.act_fit_page, "fit"),
                           (self.act_about, "about")):
             self._icon_map[act] = name
         self._apply_icons()
@@ -229,6 +235,8 @@ class MainWindow(QMainWindow):
             self.act_delete: "删除选中页（Del）",
             self.act_extract: "把选中页单独提取成 PDF（Ctrl+E）",
             self.act_nup: "拼版：多页合并到一张纸（Ctrl+M）",
+            self.act_split: "拆分页面：把一页按行列切成多张（Ctrl+Shift+M）——拼版的反向，可设重合度",
+            self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，或双击页面）",
             self.act_undo: "撤销（Ctrl+Z）",
             self.act_redo: "重做（Ctrl+Y）",
@@ -236,7 +244,6 @@ class MainWindow(QMainWindow):
             self.act_zoom_out: "缩小（Ctrl+-）",
             self.act_fit_page: "适合整页（Ctrl+0）",
             self.act_fit_width: "适合宽度（Ctrl+9）",
-            self.act_theme: "深色/浅色切换（Ctrl+T）",
             self.act_about: "关于",
         }
         for act, tip in tips.items():
@@ -264,6 +271,7 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         bar.addAction(self.act_extract)
         bar.addAction(self.act_nup)
+        bar.addAction(self.act_split)
         bar.addAction(self.act_redact)
         bar.addSeparator()
         bar.addAction(self.act_rot_left)
@@ -291,6 +299,10 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(self.act_extract)
         file_menu.addAction(self.act_nup)
+        file_menu.addAction(self.act_split)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_assoc)
+        file_menu.aboutToShow.connect(self._refresh_assoc_action)
         file_menu.addSeparator()
         file_menu.addAction(QAction("退出", self, triggered=self.close))
 
@@ -310,7 +322,6 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.act_fit_width)
         view_menu.addSeparator()
         view_menu.addAction(self.act_refresh)
-        view_menu.addAction(self.act_theme)
 
         help_menu = menubar.addMenu("帮助")
         help_menu.addAction(self.act_about)
@@ -339,6 +350,7 @@ class MainWindow(QMainWindow):
         self.act_delete.setEnabled(has_sel and not redact)
         self.act_extract.setEnabled(has_sel)
         self.act_nup.setEnabled(has_pages)
+        self.act_split.setEnabled(has_pages)
         self.act_redact.setEnabled(has_pages)
         self.act_undo.setEnabled(self.model.can_undo())
         self.act_redo.setEnabled(self.model.can_redo())
@@ -683,6 +695,101 @@ class MainWindow(QMainWindow):
             self._flash(f"已保存拼版文件：{os.path.basename(path)}（{sheets} 页）")
         self._refresh_actions()
 
+    def split_pages(self) -> None:
+        """拆分页面（拼版的反向）：把一页按模板的行列切成多张，可选重合度。"""
+        if not self.model.pages:
+            return
+        split_tpls = templates.load_split_templates()
+        selected_refs = self.canvas.selected_refs()
+        sizes_selected = [self.model.display_size(r) for r in selected_refs]
+        sizes_all = [self.model.display_size(r) for r in self.model.pages]
+        dialog = SplitDialog(split_tpls, sizes_selected, sizes_all, self)
+        if dialog.exec() != SplitDialog.Accepted:
+            return
+        tpl = dialog.template()
+        refs = selected_refs if dialog.use_selected() else list(self.model.pages)
+        if not refs:
+            refs = list(self.model.pages)
+        self.apply_split(tpl, refs, replace_in_place=dialog.replace_in_place())
+
+    def apply_split(self, tpl, refs: list, *, replace_in_place: bool = True,
+                    out_path: str | None = None) -> bool:
+        """执行拆分（对话框确认之后的部分；out_path 仅测试用，跳过另存为对话框）。"""
+        items = self.model.export_items(refs)
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            doc, counts = pdfcore.build_split_document(tpl, items)
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("拆分失败", exc)
+            return False
+        QApplication.restoreOverrideCursor()
+
+        total = doc.page_count
+        if total == 0:
+            pdfcore.close_quietly(doc)
+            self._flash("没有可拆分的页面（边距/间距太大，页面放不下这些格子）")
+            return False
+
+        skipped = sum(1 for c in counts if c == 0)
+        if replace_in_place:
+            new_refs = self.model.add_generated_document(doc, f"拆分 {tpl.name}")
+            with self.model.edit("拆分页面"):
+                cursor = 0
+                for ref, cnt in zip(refs, counts):
+                    chunk = new_refs[cursor:cursor + cnt]
+                    cursor += cnt
+                    self.model.replace_refs([ref.uid], chunk)
+            self.canvas.clear_selection()
+            first_chunk = new_refs[:counts[0]] if counts else []
+            if first_chunk:
+                self.canvas.current_uid = first_chunk[0].uid
+                self.canvas.select([r.uid for r in first_chunk])
+                self.canvas.ensure_visible(first_chunk[0].uid)
+            self._flash(f"拆分完成：{len(refs)} 页 → {total} 页"
+                        + (f"（{skipped} 页放不下，保持原样）" if skipped else ""))
+        else:
+            path = out_path
+            if not path:
+                start = self.settings.get("last_dir") or ""
+                default = os.path.join(start, f"{tpl.id}-拆分.pdf")
+                path, _ = QFileDialog.getSaveFileName(self, "保存拆分结果", native_path(default),
+                                                      "PDF 文件 (*.pdf)")
+                if not path:
+                    pdfcore.close_quietly(doc)
+                    return False
+            path = native_path(path)
+            if not path.lower().endswith(".pdf"):
+                path += ".pdf"
+            try:
+                pdfcore.save_new_document(doc, path)
+            except pdfcore.PdfError as exc:
+                QMessageBox.warning(self, "保存失败", str(exc))
+                return False
+            finally:
+                pdfcore.close_quietly(doc)
+            self.settings.set("last_dir", os.path.dirname(path))
+            self.settings.save()
+            self._flash(f"已保存拆分文件：{os.path.basename(path)}（{total} 页）")
+        self._refresh_actions()
+        return True
+
+    # ------------------------------------------------------------------ #
+    # 关联 PDF（文件菜单里，点一下关联/取消，不弹窗）
+    # ------------------------------------------------------------------ #
+    def _refresh_assoc_action(self) -> None:
+        self.act_assoc.setText(fileassoc.menu_text())
+        self.act_assoc.setEnabled(fileassoc.winreg is not None)
+
+    def toggle_pdf_association(self) -> None:
+        if fileassoc.is_associated():
+            ok, message = fileassoc.unassociate()
+        else:
+            ok, message = fileassoc.associate()
+        self._refresh_assoc_action()
+        self._flash(message)
+
     def print_pages(self) -> None:
         """打印：有选中页打选中，否则打全部；每页按页面比例居中适配纸张。"""
         refs = self.canvas.selected_refs() or list(self.model.pages)
@@ -834,26 +941,32 @@ class MainWindow(QMainWindow):
         self._flash("已重新渲染")
         self._refresh_actions()
 
-    def toggle_theme(self) -> None:
-        new = "light" if self.theme_name == "dark" else "dark"
+    def apply_system_theme(self, theme: str | None = None) -> None:
+        """深浅色跟随系统：系统主题变了（或传入 theme）就重刷调色板、图标、画布。
+
+        没有手动开关——菜单里不提供切换，配置里也没有 theme 项。
+        """
+        new = theme or system_theme()
+        if new == self.theme_name:
+            return
         self.theme_name = new
-        self.settings.set("theme", new)
-        self.settings.save()
-        apply_palette(QApplication.instance(), new)
+        app = QApplication.instance()
+        if app is not None:
+            apply_palette(app, new)
         self._apply_icons()
         self.canvas.apply_theme(new)
-        self._flash("已切换到" + ("浅色" if new == "light" else "深色") + "模式")
 
     def show_about(self) -> None:
         from .templates import templates_path
         QMessageBox.about(
             self, f"关于 {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br>"
-            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、拼版、打印、加密。<br><br>"
+            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、拼版、拆分页面、打印、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+滚轮 缩放 · "
-            "Ctrl+B 标记密文 · Ctrl+R/Shift+R 旋转 · Del 删除页 · Ctrl+Z 撤销")
+            "Ctrl+B 标记密文 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
+            "Del 删除页 · Ctrl+Z 撤销")
 
     def _show_error(self, title: str, exc: Exception) -> None:
         detail = traceback.format_exc(limit=3)
