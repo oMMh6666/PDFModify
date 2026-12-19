@@ -173,6 +173,10 @@ class MainWindow(QMainWindow):
         self.btn_search_next.setVisible(text)
         self.search_label.setVisible(text)
         self.search_hint.setVisible(image)
+        # 搜索条可见时，Esc（窗口级快捷键）随时关闭它——焦点在画布/按钮/工具栏上都生效
+        act = getattr(self, "act_close_search", None)
+        if act is not None:
+            act.setEnabled(mode != "")
 
     def _build_redact_bar(self) -> QFrame:
         bar = QFrame(self)
@@ -280,6 +284,13 @@ class MainWindow(QMainWindow):
         self.act_find.setToolTip("在当前文档里搜索文字（Ctrl+F）：高亮全部结果，上一条/下一条定位")
         self.act_find.triggered.connect(self.open_search)
 
+        # 搜索条开着时 Esc 一律关掉搜索条（不放进菜单/工具栏，只在可见时启用，免得抢别的 Esc）
+        self.act_close_search = QAction("关闭搜索", self)
+        self.act_close_search.setShortcut(QKeySequence("Esc"))
+        self.act_close_search.setShortcutContext(Qt.WindowShortcut)
+        self.act_close_search.setEnabled(False)
+        self.act_close_search.triggered.connect(self.close_search)
+
         self.act_zoom_in = QAction("放大", self)
         self.act_zoom_in.setShortcut(QKeySequence.ZoomIn)
         self.act_zoom_in.triggered.connect(self.canvas.zoom_in)
@@ -308,7 +319,7 @@ class MainWindow(QMainWindow):
                          self.act_close_doc,
                          self.act_rot_left, self.act_rot_right, self.act_delete,
                          self.act_undo, self.act_redo, self.act_redact, self.act_find,
-                         self.act_refresh])
+                         self.act_close_search, self.act_refresh])
 
         for act, name in ((self.act_open, "open"), (self.act_save, "save"),
                           (self.act_print, "print"),

@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import fitz  # noqa: E402
-from PySide6.QtCore import QPoint, QRectF, Qt  # noqa: E402
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QToolBar  # noqa: E402
 
@@ -477,7 +477,77 @@ def test_ui() -> None:
     check("Shift+Enter 定位后 checkbox 只勾第 5 页", win.canvas.selection == {win.model.pages[4].uid})
     QTest.keyClick(win.search_input, Qt.Key_Escape)
     pump(80)
-    check("Esc 关闭搜索条并清掉高亮",
+
+    # Esc 全局生效：焦点不在输入框（画布 / 按钮 / 工具栏）时也要能关掉搜索条
+    win.act_find.trigger()
+    pump(150)
+    check("重开搜索条：Esc 快捷键动作随搜索条启用",
+          win.search_bar.isVisible() and win.act_close_search.isEnabled())
+    win.canvas.setFocus()
+    pump(60)
+    QTest.keyClick(win.canvas, Qt.Key_Escape)
+    pump(80)
+    check("焦点在画布上按 Esc → 关闭搜索条并清掉高亮",
+          win.search_bar.isVisible() is False and win.search_mode == ""
+          and win.canvas._search_marks == {} and win.search_hits == []
+          and not win.act_close_search.isEnabled(),
+          f"visible={win.search_bar.isVisible()} mode={win.search_mode!r}")
+    win.act_find.trigger()
+    pump(150)
+    win.btn_search_next.setFocus()
+    pump(40)
+    QTest.keyClick(win.btn_search_next, Qt.Key_Escape)
+    pump(80)
+    check("焦点在「下一条」按钮上按 Esc → 同样关闭搜索条",
+          win.search_bar.isVisible() is False and win.canvas._search_marks == {})
+    win.act_find.trigger()
+    pump(150)
+    win.canvas.setFocus()
+    pump(40)
+    QTest.keyClick(win, Qt.Key_Escape)      # 发给主窗口（焦点控件仍是画布）
+    pump(80)
+    check("发给主窗口的 Esc 也关闭搜索条", win.search_bar.isVisible() is False)
+
+    # 与标密模式叠加：搜索条开着时 Esc 先关搜索条，再按 Esc 才退出标密模式
+    win._set_redact_mode(True)
+    pump(60)
+    win.act_find.trigger()
+    pump(150)
+    check("标密模式 + 搜索条同时开着（两条都在）",
+          win.canvas.mode == "redact" and win.redact_bar.isVisible() and win.search_bar.isVisible())
+    win.canvas.setFocus()
+    pump(40)
+    QTest.keyClick(win.canvas, Qt.Key_Escape)
+    pump(80)
+    check("第一次 Esc：只关搜索条，标密模式还在",
+          win.search_bar.isVisible() is False and win.canvas.mode == "redact"
+          and win.redact_bar.isVisible(),
+          f"mode={win.canvas.mode} bar={win.search_bar.isVisible()}")
+    QTest.keyClick(win.canvas, Qt.Key_Escape)
+    pump(80)
+    check("第二次 Esc：退出标密模式", win.canvas.mode == "browse" and not win.redact_bar.isVisible())
+
+    # 纯图片提示条同样支持 Esc 关闭
+    load_only(win, [os.path.join(SAMPLES, "sample_C_scan.pdf")])
+    win.act_find.trigger()
+    pump(150)
+    check("纯图片提示条显示", win.search_bar.isVisible() and win.search_mode == "image")
+    win.canvas.setFocus()
+    pump(40)
+    QTest.keyClick(win.canvas, Qt.Key_Escape)
+    pump(80)
+    check("纯图片提示条下焦点在画布按 Esc → 关闭提示条",
+          win.search_bar.isVisible() is False and win.search_mode == "")
+    # 回到 sample_A 继续后面的检查
+    load_only(win, [os.path.join(SAMPLES, "sample_A.pdf")])
+    win.act_find.trigger()
+    pump(150)
+    win.search_input.setText("MARKER-A")
+    pump(340)
+    check("重新搜索命中 5 处", len(win.search_hits) == 5 and win.search_bar.isVisible())
+    QTest.keyClick(win.search_input, Qt.Key_Escape)
+    pump(80)
+    check("焦点在输入框按 Esc → 关闭搜索条并清掉高亮",
           win.search_bar.isVisible() is False and win.search_mode == ""
           and win.canvas._search_marks == {} and win.search_hits == [])
 
@@ -730,6 +800,65 @@ def test_ui() -> None:
           win.search_bar.isVisible() and win.search_mode == "text")
     win.apply_system_theme("dark")
     pump(80)
+
+    # ---------------- 模拟「双击关联的 PDF 启动」：命令行打开 + 真实快捷键 ----------------
+    print("\n[11. 启动时由命令行打开 PDF（文件关联双击）→ Ctrl+F / Esc]")
+    w2 = MainWindow(Settings(os.path.join(TMP, "settings_startup.json")))
+    w2._ask_on_close = False
+    w2.resize(1360, 880)
+    w2.show()
+    w2.activateWindow()
+    pump(220)
+    files = pdfcore.iter_pdf_paths([os.path.join(SAMPLES, "sample_A.pdf")])
+    QTimer.singleShot(30, lambda: w2.open_files(files, -1))   # 与 main.py 启动时一致
+    pump(650)
+    check("命令行启动后自动打开 PDF（5 页）", len(w2.model.pages) == 5, str(len(w2.model.pages)))
+    check("启动路径下搜索动作可用、搜索条初始隐藏",
+          w2.act_find.isEnabled() and w2.search_bar.isVisible() is False)
+    w2.canvas.setFocus()
+    pump(40)
+    QTest.keyClick(w2.canvas, Qt.Key_F, Qt.ControlModifier)        # 真实 Ctrl+F 快捷键
+    pump(200)
+    check("命令行打开后按 Ctrl+F（焦点在画布）→ 搜索条出现且为文字模式",
+          w2.search_bar.isVisible() and w2.search_mode == "text"
+          and w2.search_input.isVisible(),
+          f"visible={w2.search_bar.isVisible()} mode={w2.search_mode!r}")
+    check("Ctrl+F 后输入框拿到焦点", w2.focusWidget() is w2.search_input,
+          type(w2.focusWidget()).__name__)
+    w2.search_input.setText("MARKER-A")
+    pump(340)
+    check("启动路径下搜索照常命中 5 处并高亮",
+          len(w2.search_hits) == 5 and w2.search_label.text() == "1 / 5"
+          and all(len(w2.canvas.search_marks_for(r.uid)) == 1 for r in w2.model.pages),
+          f"hits={len(w2.search_hits)}")
+    w2.canvas.setFocus()
+    pump(40)
+    QTest.keyClick(w2.canvas, Qt.Key_Escape)
+    pump(100)
+    check("启动路径下焦点在画布按 Esc → 搜索条关闭",
+          w2.search_bar.isVisible() is False and w2.canvas._search_marks == {})
+
+    # 同样的启动方式换成纯图片 PDF
+    w2.close_document(ask=False)
+    pump(120)
+    files = pdfcore.iter_pdf_paths([os.path.join(SAMPLES, "sample_C_scan.pdf")])
+    QTimer.singleShot(30, lambda: w2.open_files(files, -1))
+    pump(600)
+    check("命令行启动后自动打开扫描件（1 页）", len(w2.model.pages) == 1)
+    w2.canvas.setFocus()
+    pump(40)
+    QTest.keyClick(w2.canvas, Qt.Key_F, Qt.ControlModifier)
+    pump(200)
+    check("扫描件启动后按 Ctrl+F → 显示纯图片提示条",
+          w2.search_bar.isVisible() and w2.search_mode == "image"
+          and w2.search_hint.isVisible(),
+          f"visible={w2.search_bar.isVisible()} mode={w2.search_mode!r}")
+    QTest.keyClick(w2.canvas, Qt.Key_Escape)
+    pump(100)
+    check("提示条下按 Esc → 关闭", w2.search_bar.isVisible() is False)
+    w2.close()
+    pump(100)
+    w2.deleteLater()
 
     win.close()
     pump(100)
