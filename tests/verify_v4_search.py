@@ -400,11 +400,19 @@ def test_ui() -> None:
     check("当前项 = 第 1 页第 0 处",
           win.canvas.current_search_mark() == (win.model.pages[0].uid, 0),
           str(win.canvas.current_search_mark()))
+    check("搜到结果后只勾选命中页（第 1 页）",
+          win.canvas.selection == {win.model.pages[0].uid}
+          and win.canvas.current_uid == win.model.pages[0].uid,
+          str(len(win.canvas.selection)))
     pump(250)
     avg = tint_of(win, win.search_hits[0])
     check(f"高亮确实画在页面上（当前项橙黄：R-B={avg[0] - avg[2]:.0f}）",
           avg[0] - avg[2] > 40 and avg[0] > 150, f"RGB≈({avg[0]:.0f},{avg[1]:.0f},{avg[2]:.0f})")
 
+    # 先把多页勾上，验证点上一条/下一条会把勾选改成「只有命中的那一页」
+    win.canvas.select([win.model.pages[2].uid, win.model.pages[3].uid, win.model.pages[4].uid])
+    pump(40)
+    check("预置：先勾选第 3/4/5 页（3 页）", len(win.canvas.selection) == 3)
     # 下一条：定位到第 2 页
     win.btn_search_next.click()
     pump(160)
@@ -413,6 +421,12 @@ def test_ui() -> None:
     check("当前高亮切到第 2 页第 0 处",
           win.canvas.current_search_mark() == (win.model.pages[1].uid, 0),
           str(win.canvas.current_search_mark()))
+    check("点「下一条」后 checkbox 只勾第 2 页（原多选被清掉，其余页未勾）",
+          win.canvas.selection == {win.model.pages[1].uid}
+          and win.canvas.current_uid == win.model.pages[1].uid
+          and [win.canvas.items[r.uid].is_selected() for r in win.model.pages]
+          == [False, True, False, False, False],
+          str([win.canvas.items[r.uid].is_selected() for r in win.model.pages]))
     check("第 2 页命中已滚进视口（定位生效）", hit_in_viewport(win, win.search_hits[1]))
     check("状态栏显示定位页码", "第 2 页" in win.lbl_hint.text(), win.lbl_hint.text())
     # 非当前项的普通高亮（黄色，不含橙色描边）——抓第 1 页重新滚回去看颜色不如直接查绘制结果
@@ -431,28 +445,36 @@ def test_ui() -> None:
     check("连续下一条到 4 / 5（第 4 页）",
           win.search_index == 3 and win.canvas.current_search_mark()[0] == win.model.pages[3].uid
           and hit_in_viewport(win, win.search_hits[3]), win.search_label.text())
+    check("checkbox 跟着走到第 4 页，仍只勾这一页",
+          win.canvas.selection == {win.model.pages[3].uid},
+          str([win.canvas.items[r.uid].is_selected() for r in win.model.pages]))
     win._goto_search(1)
     pump(220)
     check("到最后一处 5 / 5（第 5 页）并定位过去",
           win.search_index == 4 and win.search_label.text() == "5 / 5"
           and hit_in_viewport(win, win.search_hits[4]), win.search_label.text())
+    check("checkbox 只勾第 5 页", win.canvas.selection == {win.model.pages[4].uid})
     shot(win, "v4_search_text.png")
     win._goto_search(1)
     pump(160)
     check("最后一个再点下一条 → 循环回 1 / 5（第 1 页）",
           win.search_index == 0 and hit_in_viewport(win, win.search_hits[0]))
+    check("循环回来 checkbox 也只勾第 1 页", win.canvas.selection == {win.model.pages[0].uid})
     win._goto_search(-1)
     pump(160)
     check("第一个点上一条 → 循环到 5 / 5（第 5 页）",
           win.search_index == 4 and hit_in_viewport(win, win.search_hits[4]))
+    check("点上一条 checkbox 只勾第 5 页", win.canvas.selection == {win.model.pages[4].uid})
 
     # 键盘：Enter 下一条 / Shift+Enter 上一条 / Esc 关闭
     QTest.keyClick(win.search_input, Qt.Key_Return)
     pump(160)
     check("Enter = 下一条（循环到 1 / 5）", win.search_index == 0, str(win.search_index))
+    check("Enter 定位后 checkbox 只勾第 1 页", win.canvas.selection == {win.model.pages[0].uid})
     QTest.keyClick(win.search_input, Qt.Key_Return, Qt.ShiftModifier)
     pump(160)
     check("Shift+Enter = 上一条（回到 5 / 5）", win.search_index == 4, str(win.search_index))
+    check("Shift+Enter 定位后 checkbox 只勾第 5 页", win.canvas.selection == {win.model.pages[4].uid})
     QTest.keyClick(win.search_input, Qt.Key_Escape)
     pump(80)
     check("Esc 关闭搜索条并清掉高亮",
@@ -492,8 +514,10 @@ def test_ui() -> None:
           win.search_hits == [] and win.search_label.text() == "" and win.canvas._search_marks == {})
     win.search_input.setText("  Document  ")
     pump(340)
-    check("首尾空格自动忽略（Document 命中 5 页）",
-          len(win.search_hits) == 5 and win.search_label.text() == "1 / 5",
+    check("首尾空格自动忽略（Document 命中 5 页），并从当前勾选的第 3 页开始定位（3 / 5）",
+          len(win.search_hits) == 5 and win.search_label.text() == "3 / 5"
+          and win.canvas.selection == {win.model.pages[2].uid}
+          and win.canvas.current_search_mark() == (win.model.pages[2].uid, 0),
           f"{len(win.search_hits)} {win.search_label.text()}")
 
     # ---------------- 同页多处命中 + 中文 ----------------
@@ -515,13 +539,19 @@ def test_ui() -> None:
           len(marks0) == 4 and len({(round(m.x(), 1), round(m.y(), 1)) for m in marks0}) == 4,
           str(len(marks0)))
     seen = []
+    seen_sel = []
     for _ in range(5):
         seen.append(win.canvas.current_search_mark())
+        seen_sel.append(win.canvas.selection == {win.search_hits[win.search_index].uid})
         win._goto_search(1)
         pump(80)
     check("下一条依次走过同页 4 处再切到第 3 页（页内序号 0..3）",
           seen[:4] == [(uids[0], i) for i in range(4)] and seen[4] == (uids[2], 0), str(seen))
+    check("同页多处切换时始终只勾选所在的那一页（第 3 页那处才把勾移到第 3 页）",
+          all(seen_sel), str(seen_sel))
     check("循环一圈回到 (第 1 页, 第 0 处)", win.canvas.current_search_mark() == (uids[0], 0))
+    check("循环回来 checkbox 只勾第 1 页", win.canvas.selection == {uids[0]},
+          str(len(win.canvas.selection)))
     check("计数显示 1 / 5", win.search_label.text() == "1 / 5", win.search_label.text())
 
     cjk_path = os.path.join(TMP, "cjk.pdf")
@@ -562,6 +592,10 @@ def test_ui() -> None:
           all(approx(a, b) for a, b in zip(back, visual_xywh)),
           f"back={tuple(round(v, 1) for v in back)} visual={tuple(round(v, 1) for v in visual_xywh)}")
     check("命中已滚进视口", hit_in_viewport(win, hit))
+    check("命中页（第 2 页）被唯一勾选",
+          win.canvas.selection == {ref.uid}
+          and [win.canvas.items[r.uid].is_selected() for r in win.model.pages] == [False, True],
+          str([win.canvas.items[r.uid].is_selected() for r in win.model.pages]))
     pump(250)
     avg = tint_of(win, hit)
     check(f"旋转页上的高亮位置正确（R-B={avg[0] - avg[2]:.0f}）", avg[0] - avg[2] > 40,
@@ -617,6 +651,11 @@ def test_ui() -> None:
     win.search_input.setText("MARKER-A")
     pump(360)
     check("涂黑前 5 处命中", len(win.search_hits) == 5)
+    check("涂黑前 checkbox 勾在第 1 页（当前命中页）",
+          win.canvas.selection == {win.model.pages[0].uid})
+    # 用户另选了别的页（多选）：涂黑刷新属于后台重算，不应清掉用户的选择
+    win.canvas.select([win.model.pages[2].uid, win.model.pages[3].uid])
+    pump(40)
     ref0 = win.model.pages[0]
     visual0 = pdfcore.search_page(win.model.doc_of(ref0), ref0.page_no, "MARKER-A-001")
     win.model.apply_redactions(ref0, visual0)
@@ -630,12 +669,22 @@ def test_ui() -> None:
           win.search_label.text() == "1 / 4"
           and win.canvas.current_search_mark() == (win.model.pages[1].uid, 0),
           f"{win.search_label.text()} {win.canvas.current_search_mark()}")
+    check("后台刷新不打乱用户已有的多选（仍是第 3/4 页）",
+          win.canvas.selection == {win.model.pages[2].uid, win.model.pages[3].uid})
+    win.btn_search_next.click()
+    pump(120)
+    check("点「下一条」后 checkbox 改成只勾新命中页（第 3 页）",
+          win.canvas.selection == {win.model.pages[2].uid}
+          and win.search_label.text() == "2 / 4",
+          f"{win.search_label.text()} sel={len(win.canvas.selection)}")
     win.undo()
     pump(360)
-    check("撤销涂黑后恢复 5 处命中、第 1 页重新高亮",
+    check("撤销涂黑后恢复 5 处命中、第 1 页重新高亮，当前项停在原命中页",
           len(win.search_hits) == 5
           and len(win.canvas.search_marks_for(ref0.uid)) == 1
-          and win.canvas.current_search_mark() == (win.model.pages[1].uid, 0),
+          and win.canvas.current_search_mark() == (win.model.pages[2].uid, 0)
+          and win.search_label.text() == "3 / 5"
+          and win.canvas.selection == {win.model.pages[2].uid},
           f"hits={len(win.search_hits)} label={win.search_label.text()}")
 
     # ---------------- 删到只剩图片页：自动切回纯图片提示；撤销恢复 ----------------

@@ -621,6 +621,16 @@ class MainWindow(QMainWindow):
                 index = 0
         self.search_index = index
         self._apply_search_current(scroll=True)
+        if not keep_current:
+            # 新搜索落到第一处命中：顺便只勾选命中所在页（页外 checkbox）
+            self._select_search_page(self.search_hits[index])
+
+    def _select_search_page(self, hit) -> None:
+        """把当前命中所在页设为**唯一**选中页（页外 checkbox 只勾这一页）。"""
+        if hit.uid not in self.canvas.items:
+            return
+        self.canvas.current_uid = hit.uid
+        self.canvas.select([hit.uid])        # 覆盖原有选择：只勾命中的这一页
 
     def _find_same_hit(self, prev) -> int:
         """刷新结果后找回原来那一处：先比 uid+矩形，再看同页，最后按页序就近。"""
@@ -661,6 +671,8 @@ class MainWindow(QMainWindow):
         self.search_index = (self.search_index + step) % len(self.search_hits)
         self._apply_search_current(scroll=True)
         hit = self.search_hits[self.search_index]
+        # 上一条 / 下一条：页外 checkbox 只勾当前命中所在的这一页
+        self._select_search_page(hit)
         self._flash(f"搜索：第 {hit.page_index + 1} 页 · 第 {self.search_index + 1} / "
                     f"{len(self.search_hits)} 处")
 
