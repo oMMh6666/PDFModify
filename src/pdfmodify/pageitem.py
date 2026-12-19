@@ -267,6 +267,9 @@ class PageItem(QGraphicsObject):
             else:
                 painter.drawText(rect, Qt.AlignCenter, f"{head}\n渲染中…")
 
+        # 搜索命中高亮叠在页面内容之上（选中边框之下）
+        self.canvas.paint_search_marks(painter, self.ref.uid)
+
         pen = QPen(BORDER_SELECTED if self._selected else self.canvas.border_color())
         pen.setCosmetic(True)
         pen.setWidth(2 if self._selected else 1)

@@ -56,11 +56,19 @@ def run(report_path: str) -> int:
         check("局部高清渲染（放大不糊的底层）", region.width >= 390 and region.height > 0,
               f"{region.width}x{region.height}")
 
+        check("文本检测：文字页", pdfcore.page_has_text(doc, 0) is True)
+        check("搜索：不区分大小写命中 1 处",
+              len(pdfcore.search_page(doc, 0, "smoke-marker-9001")) == 1)
+
         outcome = pdfcore.redact_region(doc, 0, fitz.Rect(35, 45, 330, 70))
         text = doc[0].get_text()
         check("真涂黑：敏感文字已删", "SMOKE-MARKER-9001" not in text)
         check("真涂黑：无关文字保留", "KEEP-THIS-LINE" in text)
         check("真涂黑：返回成功", outcome.ok, f"rasterized={outcome.rasterized}")
+        check("搜索：涂黑后原文搜不到",
+              pdfcore.search_page(doc, 0, "SMOKE-MARKER-9001") == [])
+        check("搜索：无关文字仍可搜到",
+              len(pdfcore.search_page(doc, 0, "KEEP-THIS-LINE")) == 1)
 
         plain = os.path.join(tmp, "plain.pdf")
         written, problems = pdfcore.export_pages([pdfcore.ExportItem(doc, 0)], plain)

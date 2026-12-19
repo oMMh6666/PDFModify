@@ -188,6 +188,58 @@ def render_region_pixmap(doc: fitz.Document, page_no: int, clip,
 
 
 # --------------------------------------------------------------------------- #
+# 文本检测与搜索（Ctrl+F）
+# --------------------------------------------------------------------------- #
+def page_has_text(doc: fitz.Document, page_no: int) -> bool:
+    """这一页有没有可提取的文字（只有空白不算）。纯图片/扫描页返回 False。"""
+    if not doc_is_open(doc):
+        return False
+    if not (0 <= page_no < doc.page_count):
+        return False
+    try:
+        return bool(doc[page_no].get_text("text").strip())
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("文本检测失败 page=%s: %s", page_no, exc)
+        return False
+
+
+def search_page(doc: fitz.Document, page_no: int, query: str,
+                *, limit: int | None = None) -> list[tuple[float, float, float, float]]:
+    """在一页里查找 query（不区分大小写，沿用 MuPDF 匹配规则，支持跨行/多词）。
+
+    返回**视觉坐标**（page.rect 空间，已含文档自身 /Rotate）的矩形列表 (x0, y0, x1, y1)，
+    按阅读顺序排列。实测：search_for 返回的是未旋转的内容坐标，必须乘
+    page.rotation_matrix 才是用户看到的位置（/Rotate=90 时 x/y 会互换）。
+    """
+    if not query or not doc_is_open(doc):
+        return []
+    if not (0 <= page_no < doc.page_count):
+        return []
+    try:
+        page = doc[page_no]
+        raw = page.search_for(query)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("搜索失败 page=%s: %s", page_no, exc)
+        return []
+
+    page_rect = fitz.Rect(page.rect)
+    rotated = page.rotation % 360 != 0
+    hits: list[tuple[float, float, float, float]] = []
+    for item in raw:
+        rect = fitz.Rect(item)
+        if rotated:
+            mapped = rect * page.rotation_matrix
+            rect = fitz.Rect(mapped) if not isinstance(mapped, fitz.Rect) else mapped
+        rect = _normalized(rect) & page_rect
+        if rect.is_empty or rect.width <= 0 or rect.height <= 0:
+            continue
+        hits.append((float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+        if limit is not None and len(hits) >= limit:
+            break
+    return hits
+
+
+# --------------------------------------------------------------------------- #
 # 加密与合并导出
 # --------------------------------------------------------------------------- #
 def build_permissions(options: SaveOptions) -> int:

@@ -68,6 +68,9 @@ class Canvas(QGraphicsView):
         self.zoom: float = 1.0
         self.mode: str = "browse"
         self.marks: dict[str, list[QRectF]] = {}
+        # 搜索结果高亮：uid -> 显示坐标矩形列表；_search_current = (uid, 该页里第几处)
+        self._search_marks: dict[str, list[QRectF]] = {}
+        self._search_current: tuple[str, int] | None = None
         self.selected_box: RedactBox | None = None
         self.plain_wheel_zoom_enabled: bool = False
 
@@ -573,6 +576,83 @@ class Canvas(QGraphicsView):
             if item.ref.doc_id == doc_id and item.ref.page_no == page_no:
                 item.reset_pixmap()
         self._schedule_render(0)
+
+    # ------------------------------------------------------------------ #
+    # 搜索高亮（Ctrl+F）
+    # ------------------------------------------------------------------ #
+    def set_search_marks(self, hits, current_index: int = -1) -> None:
+        """设置要高亮的所有命中。hits 需带 .uid / .rect（页面显示坐标 pt）。
+
+        current_index 指向 current 那一处（-1 = 无当前项），当前项用橙色+描边，
+        其余用半透明黄色。
+        """
+        old = set(self._search_marks)
+        marks: dict[str, list[QRectF]] = {}
+        current: tuple[str, int] | None = None
+        for i, hit in enumerate(hits):
+            bucket = marks.setdefault(hit.uid, [])
+            if i == current_index:
+                current = (hit.uid, len(bucket))
+            bucket.append(QRectF(hit.rect))
+        self._search_marks = marks
+        self._search_current = current
+        self._refresh_search_items(old | set(marks))
+
+    def clear_search_marks(self) -> None:
+        if not self._search_marks and self._search_current is None:
+            return
+        old = set(self._search_marks)
+        self._search_marks = {}
+        self._search_current = None
+        self._refresh_search_items(old)
+
+    def _refresh_search_items(self, uids: Iterable[str]) -> None:
+        for uid in uids:
+            item = self.items.get(uid)
+            if item is not None:
+                item.update()
+
+    def search_marks_for(self, uid: str) -> list[QRectF]:
+        return list(self._search_marks.get(uid, []))
+
+    def current_search_mark(self) -> tuple[str, int] | None:
+        return self._search_current
+
+    def paint_search_marks(self, painter: QPainter, uid: str) -> None:
+        """PageItem.paint 在画完页面内容之后调用：把命中矩形叠在页面上。"""
+        rects = self._search_marks.get(uid)
+        if not rects:
+            return
+        cur_uid, cur_local = self._search_current if self._search_current else ("", -1)
+        painter.save()
+        for i, rect in enumerate(rects):
+            if uid == cur_uid and i == cur_local:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(QColor(255, 138, 0, 135)))
+                painter.drawRect(rect)
+                pen = QPen(QColor("#FF6A00"), 2.0)
+                pen.setCosmetic(True)        # 描边粗细按屏幕像素，缩放后始终 2px
+                pen.setJoinStyle(Qt.MiterJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRect(rect)
+            else:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(QColor(255, 214, 10, 110)))
+                painter.drawRect(rect)
+        painter.restore()
+
+    def reveal_search_hit(self, hit, *, margin: int = 36) -> None:
+        """把某处命中滚进视口：已经在内圈（留了边距）就不动，否则居中到它。"""
+        item = self.items.get(hit.uid)
+        if item is None:
+            return
+        scene_rect = item.mapRectToScene(QRectF(hit.rect))
+        view_rect = self.mapFromScene(scene_rect).boundingRect()
+        inner = self.viewport().rect().adjusted(margin, margin, -margin, -margin)
+        if inner.contains(view_rect):
+            return
+        self.centerOn(scene_rect.center())
 
     # ------------------------------------------------------------------ #
     # 标密框

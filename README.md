@@ -4,7 +4,7 @@
 
 # PDFModify
 
-**Windows 上的轻量 PDF 拼装 + 拆分 + 真涂黑工具。** 打开就是页面网格，排序、旋转、删页、插页、标密、拼版、拆分、打印全在这一个视图里完成。
+**Windows 上的轻量 PDF 拼装 + 拆分 + 真涂黑 + 搜索工具。** 打开就是页面网格，排序、旋转、删页、插页、标密、拼版、拆分、搜索、打印全在这一个视图里完成。
 
 PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
@@ -44,6 +44,18 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
 ![拆分结果](docs/img/06-split-result.png)
 
+搜索（`Ctrl+F`）：工具栏正下方弹出搜索条，全部命中黄色高亮、当前项橙色描边并自动滚动定位，`上一条` / `下一条` 循环跳转（下图 2 / 12 处）：
+
+![搜索](docs/img/v4-search.png)
+
+浅色主题下的搜索条：
+
+![搜索-浅色](docs/img/v4-search-light.png)
+
+整份文件一页文字都没有（纯图片 / 扫描件）：搜索条直接提示「纯图片 PDF：所有页面都没有文字，不支持搜索」，不显示搜索框：
+
+![纯图片不支持搜索](docs/img/v4-search-image.png)
+
 ## 功能
 
 | 能力 | 说明 |
@@ -55,6 +67,7 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 | 真涂黑标密 | `Ctrl+B` 进入，拉框标记敏感区域；应用后走 MuPDF `add_redact_annot` + `apply_redactions`，区域内的文字与像素被移除，再画纯黑块，事后仍可撤销 |
 | 拼版 | `Ctrl+M`，多页缩排到一张纸（发票 2×2 等），纸张/方向/行列/边距/间距/填充顺序/自动旋转都可调，模板存在 `config\templates.json` |
 | 拆分页面 | `Ctrl+Shift+M`，拼版的反向：把一页按行列切成多张，模板与拼版同构（行列 / 外边距 / 间距）另有**重合度**（相邻两张共享的宽度，mm，默认横纵各 5mm，0 = 不重叠），切出的是矢量页、文字仍可提取复制；可原位替换原页（可撤销）或另存为新文件，模板存在 `config\split_templates.json` |
+| 搜索 | `Ctrl+F`，工具栏正下方弹出搜索条。**只要有任意一页有文字**：搜索框 + `上一条` / `下一条` + `当前 / 总数` 计数，全部命中黄色高亮、当前项橙色描边并滚动定位（循环跳转），支持中文/英文、不区分大小写、同页多处逐处走；页面旋转、排序、删页、涂黑/撤销后高亮自动刷新。**所有页面都没有文字（纯图片 / 扫描件）**：同一位置直接提示「纯图片 PDF：所有页面都没有文字，不支持搜索」 |
 | 关联 PDF | 文件菜单里「关联 PDF 打开（未关联）」：点一下就让系统用本程序打开 .pdf，再点一下取消并还原原来的默认程序；不弹窗、不强制，关联丢失时菜单里显示「未关联」 |
 | 加密 | 保存时设打开密钥与编辑密钥，可勾选禁止修改/复制/打印 |
 | 提取 / 打印 | `Ctrl+E` 把选中页另存为新 PDF；`Ctrl+P` 走系统打印，有选中打选中、没选中打全部，保留页面旋转 |
@@ -65,7 +78,7 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
 Windows 10 / 11，免安装：
 
-1. 到 [Releases](../../releases) 下载最新的 `PDFModify-3.0.0-win64.zip`（约 51MB，单文件 exe）；
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify-4.0.0-win64.zip`（约 51MB，单文件 exe）；
 2. 解压到任意目录，双击 `PDFModify.exe`（单文件版首次启动会自解压到 `%TEMP%`，约 2~4 秒，之后快很多）；
 3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
 
@@ -79,6 +92,7 @@ Windows 10 / 11，免安装：
 | `Ctrl+S` | 保存 / 导出 |
 | `Ctrl+E` / `Ctrl+M` / `Ctrl+Shift+M` / `Ctrl+P` | 提取选中页 / 拼版 / 拆分页面 / 打印 |
 | `Ctrl+B` | 标记密文（涂黑） |
+| `Ctrl+F` | 搜索：弹出搜索条并聚焦输入框；输入框内 `Enter` 下一条、`Shift+Enter` 上一条、`Esc` 关闭并清掉高亮 |
 | `Ctrl+R` / `Ctrl+Shift+R` | 右转 / 左转 90° |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做（只在「编辑」菜单里，工具栏没有按钮，避免误点） |
 | `Ctrl+A` / `Del` | 全选 / 删除选中页 |
@@ -122,6 +136,8 @@ delivery\PDFModify\PDFModify.exe --smoke
 .\.venv\Scripts\python.exe tests\verify_v3_split.py          # 拆分页面 69 项（v3）
 .\.venv\Scripts\python.exe tests\verify_v3_fileassoc.py      # PDF 关联 44 项（v3，在临时注册表根里测）
 .\.venv\Scripts\python.exe tests\verify_theme_follow.py      # 深浅色跟随系统 15 项（v3，无手动切换/无配置项）
+.\.venv\Scripts\python.exe tests\verify_v4_search.py         # 搜索 Ctrl+F 125 项（v4：文本检测/纯图片提示/高亮/上下定位/旋转与涂黑联动）
+.\.venv\Scripts\python.exe tests\shot_v4_search.py           # 搜索界面截图（真实桌面）
 ```
 
 样张由 `tests\make_samples.py` 生成；README 截图由 `tests\make_readme_shots.py` 生成（需真实桌面，不能设 `QT_QPA_PLATFORM=offscreen`，否则字体库不加载）。
@@ -132,8 +148,9 @@ delivery\PDFModify\PDFModify.exe --smoke
 PDFModify/
 ├─ src/main.py                 入口（--smoke 自检、--exit-after 测速、命令行传入 PDF）
 ├─ src/pdfmodify/
-│  ├─ pdfcore.py               唯一接触 PyMuPDF 的层：渲染 / 真涂黑 / 拼版 / 拆分 / 加密
-│  ├─ canvas.py                页面网格画布：流式布局、缩放、框选、拖放、标密交互
+│  ├─ pdfcore.py               唯一接触 PyMuPDF 的层：渲染 / 真涂黑 / 拼版 / 拆分 / 加密 / 文本检测与搜索
+│  ├─ search.py                搜索逻辑：文本检测缓存、逐页匹配、视觉坐标→显示坐标换算
+│  ├─ canvas.py                页面网格画布：流式布局、缩放、框选、拖放、标密交互、搜索高亮层
 │  ├─ pageitem.py              页面图元 + 标密框（8 手柄缩放）+ 来源色背板
 │  ├─ model.py / render.py     页面模型与撤销栈 / 位图缓存（按缩放档位分桶）
 │  ├─ templates.py             拼版模板 + 拆分模板（JSON 读写、几何计算）
@@ -154,6 +171,7 @@ PDFModify/
 ## 已知边界
 
 - 只做页面级改动（排序、旋转、删除、提取、标密、拼版、拆分、打印），不编辑页面内的文字，也不插入空白页。
+- 搜索只查 PDF 的**文本层**：扫描件/图片里的文字（没有文本层的纯图片 PDF）搜不到，程序会直接提示「纯图片 PDF…不支持搜索」，需要先自行 OCR 出文本层再搜。
 - 拆分层是按矩形硬裁的：正好压在切线上的字会被一分为二，想让重叠区盖住边界上的文字，把重合度调大即可。
 - 文件关联只改当前用户的设置（HKCU），不需要管理员权限；如果系统里其它软件把 .pdf 默认程序抢了回去，菜单会自动显示回「未关联」，再点一下即可。
 - 极少数带复杂透明蒙版或特殊字体的 PDF，涂黑后若仍有残留，程序会在状态栏提示并栅格化兜底。

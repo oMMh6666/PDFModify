@@ -1,16 +1,16 @@
-"""主窗口：工具栏 + 标密条 + 页面画布 + 状态栏。"""
+"""主窗口：工具栏 + 搜索条 + 标密条 + 页面画布 + 状态栏。"""
 
 from __future__ import annotations
 
 import os
 import traceback
 
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (QAction, QKeySequence, QPainter, QPixmap, QTransform)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QMainWindow, QMessageBox, QPushButton, QToolBar,
-                               QVBoxLayout, QWidget)
+                               QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+                               QToolBar, QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
 from .canvas import Canvas
@@ -19,8 +19,15 @@ from .icons import app_icon, make_icon
 from .model import Model
 from .paths import native_path
 from .render import pixmap_to_qimage
+from .search import SearchEngine
 from .settings import Settings
 from .theme import apply_palette, system_theme
+
+
+def _rects_close(a: QRectF, b: QRectF, tol: float = 1.0) -> bool:
+    """两个矩形是不是同一处（容差 tol pt）。"""
+    return (abs(a.x() - b.x()) <= tol and abs(a.y() - b.y()) <= tol
+            and abs(a.width() - b.width()) <= tol and abs(a.height() - b.height()) <= tol)
 
 
 class MainWindow(QMainWindow):
@@ -36,6 +43,10 @@ class MainWindow(QMainWindow):
         self._pending_center = False
         self._templates = templates.load_templates()
         self._icon_map: dict[QAction, str] = {}
+        self.search_engine = SearchEngine(self.model)
+        self.search_hits: list = []
+        self.search_index: int = -1
+        self.search_mode: str = ""          # "" 条隐藏 / "text" 可搜索 / "image" 纯图片提示
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
@@ -51,10 +62,19 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        # 顺序：搜索条（Ctrl+F）→ 标密条（Ctrl+B）→ 页面画布，两条都在工具栏正下方
+        self.search_bar = self._build_search_bar()
+        layout.addWidget(self.search_bar)
         self.redact_bar = self._build_redact_bar()
         layout.addWidget(self.redact_bar)
         layout.addWidget(self.canvas, 1)
         self.setCentralWidget(central)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(160)
+        self._search_keep_current = False
+        self._search_timer.timeout.connect(self._run_pending_search)
 
         self._build_actions()
         self._build_toolbar()
@@ -72,7 +92,10 @@ class MainWindow(QMainWindow):
         self.canvas.modeChanged.connect(self._on_mode_changed)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
+        self.model.structureChanged.connect(self._on_search_structure_changed)
+        self.model.contentChanged.connect(lambda *_: self._on_search_content_changed())
 
+        self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
         self.canvas.apply_theme(self.theme_name)
         self._refresh_actions()
@@ -82,6 +105,75 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # 界面搭建
     # ------------------------------------------------------------------ #
+    def _build_search_bar(self) -> QFrame:
+        """工具栏正下方的搜索条（Ctrl+F）。
+
+        同一行里按文档情况切换两种样貌：
+        - 有文字：搜索框 + 上一条 / 下一条 + "当前 / 总数" + 关闭；
+        - 全是图片（没有一页有文本）：直接显示"纯图片 PDF，不支持搜索"的提示。
+        """
+        bar = QFrame(self)
+        bar.setObjectName("searchBar")
+        bar.setFixedHeight(46)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(8)
+
+        tag = QLabel("搜索")
+        tag.setObjectName("searchTag")
+        layout.addWidget(tag)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("输入要搜索的文字（Enter 下一条，Shift+Enter 上一条）")
+        self.search_input.setToolTip("支持中文与英文，不区分大小写；Esc 关闭搜索")
+        self.search_input.setMinimumWidth(280)
+        self.search_input.setMaximumWidth(420)
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.installEventFilter(self)
+        layout.addWidget(self.search_input)
+
+        self.btn_search_prev = QPushButton("上一条")
+        self.btn_search_prev.setToolTip("上一条搜索结果（Shift+Enter）")
+        self.btn_search_prev.clicked.connect(lambda: self._goto_search(-1))
+        layout.addWidget(self.btn_search_prev)
+
+        self.btn_search_next = QPushButton("下一条")
+        self.btn_search_next.setToolTip("下一条搜索结果（Enter）")
+        self.btn_search_next.clicked.connect(lambda: self._goto_search(1))
+        layout.addWidget(self.btn_search_next)
+
+        self.search_label = QLabel("")
+        self.search_label.setObjectName("searchCount")
+        self.search_label.setMinimumWidth(72)
+        layout.addWidget(self.search_label)
+
+        self.search_hint = QLabel("纯图片 PDF：所有页面都没有文字，不支持搜索")
+        self.search_hint.setObjectName("searchHint")
+        self.search_hint.setToolTip("这份 PDF 每一页都是图片（扫描件），没有文本层，无法搜索")
+        layout.addWidget(self.search_hint)
+
+        layout.addStretch(1)
+
+        self.btn_search_close = QPushButton("关闭")
+        self.btn_search_close.setToolTip("关闭搜索（Esc）")
+        self.btn_search_close.clicked.connect(self.close_search)
+        layout.addWidget(self.btn_search_close)
+
+        self._set_search_mode("")
+        return bar
+
+    def _set_search_mode(self, mode: str) -> None:
+        """切换搜索条内容：text = 搜索框，image = 纯图片提示，"" = 清空。"""
+        self.search_mode = mode
+        text = mode == "text"
+        image = mode == "image"
+        self.search_input.setVisible(text)
+        self.btn_search_prev.setVisible(text)
+        self.btn_search_next.setVisible(text)
+        self.search_label.setVisible(text)
+        self.search_hint.setVisible(image)
+
     def _build_redact_bar(self) -> QFrame:
         bar = QFrame(self)
         bar.setObjectName("redactBar")
@@ -183,6 +275,11 @@ class MainWindow(QMainWindow):
         self.act_redact.setToolTip("标记密文(涂黑)（Ctrl+B）：框选后彻底抹除内容")
         self.act_redact.toggled.connect(self._set_redact_mode)
 
+        self.act_find = QAction("搜索", self)
+        self.act_find.setShortcut(QKeySequence.Find)
+        self.act_find.setToolTip("在当前文档里搜索文字（Ctrl+F）：高亮全部结果，上一条/下一条定位")
+        self.act_find.triggered.connect(self.open_search)
+
         self.act_zoom_in = QAction("放大", self)
         self.act_zoom_in.setShortcut(QKeySequence.ZoomIn)
         self.act_zoom_in.triggered.connect(self.canvas.zoom_in)
@@ -210,7 +307,8 @@ class MainWindow(QMainWindow):
         self.addActions([self.act_open, self.act_save, self.act_print, self.act_extract, self.act_nup,
                          self.act_close_doc,
                          self.act_rot_left, self.act_rot_right, self.act_delete,
-                         self.act_undo, self.act_redo, self.act_redact, self.act_refresh])
+                         self.act_undo, self.act_redo, self.act_redact, self.act_find,
+                         self.act_refresh])
 
         for act, name in ((self.act_open, "open"), (self.act_save, "save"),
                           (self.act_print, "print"),
@@ -307,6 +405,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(QAction("退出", self, triggered=self.close))
 
         edit_menu = menubar.addMenu("编辑")
+        edit_menu.addAction(self.act_find)
+        edit_menu.addSeparator()
         edit_menu.addAction(self.act_undo)
         edit_menu.addAction(self.act_redo)
         edit_menu.addSeparator()
@@ -359,6 +459,7 @@ class MainWindow(QMainWindow):
         self.act_fit_page.setEnabled(has_pages)
         self.act_fit_width.setEnabled(has_pages)
         self.act_select_all.setEnabled(has_pages)
+        self.act_find.setEnabled(has_pages)
         if self.act_redact.isChecked() != redact:
             self.act_redact.blockSignals(True)
             self.act_redact.setChecked(redact)
@@ -424,6 +525,185 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
 
     # ------------------------------------------------------------------ #
+    # 搜索（Ctrl+F）
+    # ------------------------------------------------------------------ #
+    def _activate_central_layout(self) -> None:
+        """显示/隐藏工具栏下方的条之后立刻让布局生效，画布视口高度才是最终值。"""
+        central = self.centralWidget()
+        if central is not None and central.layout() is not None:
+            central.layout().activate()
+
+    def open_search(self) -> None:
+        """Ctrl+F：在工具栏下方展开搜索条；纯图片 PDF 则只显示"不支持搜索"的提示。"""
+        if not self.model.pages:
+            self._flash("先打开 PDF 再搜索")
+            return
+        if not self.search_bar.isVisible():
+            self.search_bar.setVisible(True)
+            self._activate_central_layout()
+        if self.search_engine.has_any_text():
+            self._set_search_mode("text")
+            self.search_input.setFocus(Qt.ShortcutFocusReason)
+            self.search_input.selectAll()
+            if self.search_hits and self.search_input.text().strip():
+                # 再次按 Ctrl+F：已有结果就保留当前项并定位过去，不从头开始
+                self._apply_search_current(scroll=True)
+            else:
+                self._run_search(keep_current=False)
+        else:
+            # 一页有文字的都没有 → 纯图片（扫描件），不支持搜索
+            self._set_search_mode("image")
+            self._reset_search_state()
+            self._flash("该 PDF 全部为图片，没有可搜索的文字，不支持搜索")
+
+    def close_search(self) -> None:
+        """收起搜索条并清掉所有高亮（Esc / 关闭按钮）。"""
+        was_visible = self.search_bar.isVisible()
+        self._search_timer.stop()
+        self._reset_search_state()
+        self.search_bar.setVisible(False)
+        self._set_search_mode("")
+        if was_visible:
+            self.canvas.setFocus()
+
+    def _reset_search_state(self) -> None:
+        self.search_hits = []
+        self.search_index = -1
+        self.canvas.clear_search_marks()
+        self.search_label.setText("")
+        self._update_search_nav()
+
+    def _on_search_text_changed(self, _text: str) -> None:
+        if self.search_mode != "text":
+            return
+        self._search_keep_current = False
+        self._search_timer.start()          # 防抖：连续输入时只在停顿后搜一次
+
+    def _run_pending_search(self) -> None:
+        self._run_search(keep_current=self._search_keep_current)
+
+    def _run_search(self, keep_current: bool = False) -> None:
+        """按搜索框当前文字重新匹配所有页面并高亮；keep_current=保留当前命中项。"""
+        self._search_timer.stop()
+        if self.search_mode != "text":
+            return
+        query = self.search_input.text().strip()
+        prev_hit = (self.search_hits[self.search_index]
+                    if 0 <= self.search_index < len(self.search_hits) else None)
+
+        if not query:
+            self._reset_search_state()
+            return
+
+        hits = self.search_engine.search(query)
+        self.search_hits = hits
+        if not hits:
+            self.search_index = -1
+            self.canvas.clear_search_marks()
+            self.search_label.setText("无匹配")
+            self.search_label.setToolTip("")
+            self._update_search_nav()
+            return
+
+        index = -1
+        if keep_current and prev_hit is not None:
+            index = self._find_same_hit(prev_hit)
+        if index < 0:
+            # 从当前页开始往后找第一处（找不到就回到第 1 处）
+            anchor = self.model.index_of(self.canvas.current_uid)
+            if anchor < 0:
+                anchor = 0
+            for i, hit in enumerate(hits):
+                if hit.page_index >= anchor:
+                    index = i
+                    break
+            if index < 0:
+                index = 0
+        self.search_index = index
+        self._apply_search_current(scroll=True)
+
+    def _find_same_hit(self, prev) -> int:
+        """刷新结果后找回原来那一处：先比 uid+矩形，再看同页，最后按页序就近。"""
+        for i, hit in enumerate(self.search_hits):
+            if hit.uid == prev.uid and _rects_close(hit.rect, prev.rect):
+                return i
+        for i, hit in enumerate(self.search_hits):
+            if hit.uid == prev.uid:
+                return i
+        for i, hit in enumerate(self.search_hits):
+            if hit.page_index >= prev.page_index:
+                return i
+        return len(self.search_hits) - 1 if self.search_hits else -1
+
+    def _apply_search_current(self, scroll: bool = True) -> None:
+        if not (0 <= self.search_index < len(self.search_hits)):
+            return
+        hit = self.search_hits[self.search_index]
+        self.canvas.set_search_marks(self.search_hits, self.search_index)
+        self.search_label.setText(f"{self.search_index + 1} / {len(self.search_hits)}")
+        self.search_label.setToolTip(
+            f"共 {len(self.search_hits)} 处匹配，当前第 {self.search_index + 1} 处（第 {hit.page_index + 1} 页）")
+        self._update_search_nav()
+        if scroll:
+            self.canvas.reveal_search_hit(hit)
+
+    def _goto_search(self, step: int) -> None:
+        """上一条 / 下一条（循环）：更新当前高亮并滚动定位。"""
+        if self.search_mode != "text":
+            return
+        if self._search_timer.isActive():
+            # 刚输入完还没到防抖时间就按了 Enter：先立刻搜出来
+            self._search_timer.stop()
+            self._run_search(keep_current=self._search_keep_current)
+            return
+        if not self.search_hits:
+            return
+        self.search_index = (self.search_index + step) % len(self.search_hits)
+        self._apply_search_current(scroll=True)
+        hit = self.search_hits[self.search_index]
+        self._flash(f"搜索：第 {hit.page_index + 1} 页 · 第 {self.search_index + 1} / "
+                    f"{len(self.search_hits)} 处")
+
+    def _update_search_nav(self) -> None:
+        has_hits = bool(self.search_hits)
+        self.btn_search_prev.setEnabled(has_hits)
+        self.btn_search_next.setEnabled(has_hits)
+
+    def _on_search_structure_changed(self) -> None:
+        """页面增删/排序/旋转/拼版/拆分/撤销后：重新判断是否可搜并刷新高亮。"""
+        if not self.search_bar.isVisible():
+            return
+        if not self.model.pages:
+            self.close_search()
+            return
+        if self.search_engine.has_any_text():
+            self._set_search_mode("text")
+            self._search_keep_current = True
+            self._search_timer.start(0)      # 合并同一次操作里的多次变化，稍后统一重算
+        else:
+            self._set_search_mode("image")
+            self._search_timer.stop()
+            self._reset_search_state()
+
+    def _on_search_content_changed(self) -> None:
+        """页面内容变了（涂黑/撤销涂黑）：命中位置可能失效，保留当前项重算。"""
+        if self.search_bar.isVisible() and self.search_mode == "text":
+            self._search_keep_current = True
+            self._search_timer.start(0)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.search_input and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Escape:
+                self.close_search()
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                step = -1 if event.modifiers() & Qt.ShiftModifier else 1
+                self._goto_search(step)
+                return True
+        return super().eventFilter(obj, event)
+
+    # ------------------------------------------------------------------ #
     # 打开文件
     # ------------------------------------------------------------------ #
     def choose_files(self) -> None:
@@ -467,6 +747,8 @@ class MainWindow(QMainWindow):
 
         self.canvas.clear_selection()
         self.canvas.marks.clear()
+        if self.search_bar.isVisible():
+            self.close_search()
         if self.canvas.mode != "browse":     # 关文档时顺手退出标记密文模式，别留个空条
             self.canvas.set_mode("browse")
         self.model.close_all()
@@ -965,7 +1247,7 @@ class MainWindow(QMainWindow):
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+滚轮 缩放 · "
-            "Ctrl+B 标记密文 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
+            "Ctrl+B 标记密文 · Ctrl+F 搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
             "Del 删除页 · Ctrl+Z 撤销")
 
     def _show_error(self, title: str, exc: Exception) -> None:

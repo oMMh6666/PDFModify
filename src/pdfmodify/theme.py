@@ -40,6 +40,7 @@ DARK = {
     "accent": "#2F7BF6",
     "accent_hover": "#4A8CF8",
     "danger": "#E5484D",
+    "warn": "#F5A524",
 }
 
 LIGHT = {
@@ -52,6 +53,7 @@ LIGHT = {
     "accent": "#2F7BF6",
     "accent_hover": "#4A8CF8",
     "danger": "#D93F42",
+    "warn": "#B45309",
 }
 
 
@@ -208,6 +210,13 @@ def stylesheet(theme: str) -> str:
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
     }}
+    QFrame#searchBar {{
+        background: {c['panel_alt']};
+        border-bottom: 1px solid {c['border']};
+    }}
+    QLabel#searchTag {{ font-weight: 600; }}
+    QLabel#searchHint {{ color: {c['warn']}; font-weight: 600; }}
+    QLabel#searchCount {{ color: {c['text_dim']}; }}
     QToolTip {{
         background: {c['panel_alt']};
         color: {c['text']};
