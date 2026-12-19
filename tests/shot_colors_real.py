@@ -104,7 +104,7 @@ def main() -> int:
     print(f"插入竖线（index={canvas._drop_index}）-> C2_insert_line.png")
     canvas._clear_indicator()
 
-    win.toggle_theme()
+    win.apply_system_theme("light")
     pump(700)
     win.grab().save(os.path.join(SHOTS, "C3_colors_light.png"))
     print("浅色 -> C3_colors_light.png")

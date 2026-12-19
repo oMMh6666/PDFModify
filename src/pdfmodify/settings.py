@@ -9,8 +9,7 @@ from typing import Any
 from . import paths
 
 DEFAULTS: dict[str, Any] = {
-    # 深色模式交付：默认 dark；"light" 可切浅色
-    "theme": "dark",
+    # 深浅色不在这里：自动跟随系统（见 theme.system_theme），没有选项可配
     # 普通滚轮是否缩放（默认只滚屏，缩放用 Ctrl+滚轮 / 工具栏）
     "plain_wheel_zoom": False,
     # 页面之间的间隙（pt，视图单位），缩小时会自动放大到至少 10px

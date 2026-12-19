@@ -14,7 +14,7 @@ from pdfmodify import APP_NAME, pdfcore
 from pdfmodify.icons import app_icon
 from pdfmodify.mainwindow import MainWindow
 from pdfmodify.settings import Settings
-from pdfmodify.theme import apply_palette
+from pdfmodify.theme import apply_palette, system_theme
 
 
 def _setup_logging() -> None:
@@ -46,10 +46,15 @@ def main() -> int:
     app.setWindowIcon(app_icon())
 
     settings = Settings()
-    apply_palette(app, str(settings.get("theme") or "dark"))
+    # 深浅色自动跟随系统（没有手动切换、没有配置项）
+    apply_palette(app, system_theme())
     app.setFont(QFont("Microsoft YaHei UI", 9))
 
     window = MainWindow(settings)
+    # 运行中系统切了深色/浅色，界面跟着变（Qt 6.5+ 的 colorSchemeChanged；没有就只在启动时读一次）
+    hints = app.styleHints()
+    if hasattr(hints, "colorSchemeChanged"):
+        hints.colorSchemeChanged.connect(lambda *_: window.apply_system_theme())
     window.show()
 
     args = sys.argv[1:]

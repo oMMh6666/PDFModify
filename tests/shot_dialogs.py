@@ -64,10 +64,10 @@ def main():
 
     win.open_files([os.path.join(SAMPLES, "sample_A.pdf")], -1)
     pump(400)
-    win.toggle_theme()
+    win.apply_system_theme("light")
     pump(400)
     win.grab().save(os.path.join(SHOTS, "S5_light_theme.png"))
-    win.toggle_theme()
+    win.apply_system_theme("dark")
     pump(300)
 
     win.close()

@@ -173,6 +173,174 @@ class NupTemplate:
                 f" · {self.cols}×{self.rows}")
 
 
+# --------------------------------------------------------------------------- #
+# 拆分（拼版的反向操作）：一页 → 按行列切成多张
+# --------------------------------------------------------------------------- #
+# 与拼版模板分开存：config/split_templates.json。
+# 两者共用同一套几何语义（mm、margin、gap），拆分多了「重合度」：
+#   把一页当作"整张纸"，按 cols×rows 切格子；
+#   overlap 是相邻两块之间**实际重叠的宽度**（mm）：0=不重叠，就切在格子上；
+#   设成 3 就是相邻两块共享 3mm 同一片内容（每块在内部边界处各多带 (3+间距)/2），方便对齐粘贴。
+SPLIT_SCHEMA = 1
+
+
+@dataclass
+class SplitTemplate:
+    id: str = "even_2x2"
+    name: str = "均分 2×2"
+    cols: int = 2
+    rows: int = 2
+    margin_mm: float = 0.0
+    gap_x_mm: float = 0.0
+    gap_y_mm: float = 0.0
+    overlap_x_mm: float = 0.0
+    overlap_y_mm: float = 0.0
+
+    def sanitized(self) -> "SplitTemplate":
+        tpl = SplitTemplate(**asdict(self))
+        tpl.cols = max(1, min(12, int(self.cols or 1)))
+        tpl.rows = max(1, min(12, int(self.rows or 1)))
+        tpl.margin_mm = max(0.0, float(self.margin_mm or 0.0))
+        tpl.gap_x_mm = max(0.0, float(self.gap_x_mm or 0.0))
+        tpl.gap_y_mm = max(0.0, float(self.gap_y_mm or 0.0))
+        tpl.overlap_x_mm = max(0.0, float(self.overlap_x_mm or 0.0))
+        tpl.overlap_y_mm = max(0.0, float(self.overlap_y_mm or 0.0))
+        if not str(tpl.id).strip():
+            tpl.id = "custom"
+        if not str(tpl.name).strip():
+            tpl.name = tpl.id
+        return tpl
+
+    @property
+    def capacity(self) -> int:
+        return max(1, self.cols * self.rows)
+
+    def cell_size(self, page_w: float, page_h: float) -> tuple[float, float]:
+        margin = self.margin_mm * MM_TO_PT
+        gap_x = self.gap_x_mm * MM_TO_PT
+        gap_y = self.gap_y_mm * MM_TO_PT
+        cell_w = (page_w - 2 * margin - (self.cols - 1) * gap_x) / self.cols
+        cell_h = (page_h - 2 * margin - (self.rows - 1) * gap_y) / self.rows
+        return cell_w, cell_h
+
+    def tile_rects(self, page_w: float, page_h: float) -> list[tuple[float, float, float, float]]:
+        """把 page_w×page_h 的一页切成 cols×rows 块，返回每块的矩形 (x0,y0,x1,y1)，pt。
+
+        - 顺序：逐行，左上 → 右下（与拼版的横向填充一致）
+        - 外边距 / 格子间距与拼版同义（放在拼版里留白的边距、格子之间的缝）
+        - 重合度 overlap 是相邻两块**实际共享**的宽度（0 = 不重叠，就切在格子上）：
+          设了重合度后，每块在内部边界两侧各向外多带 (overlap + gap)/2，
+          两块叠起来正好共享 overlap 宽（有间距时也按这个口径算）
+        - 结果一律裁到页面范围内；页面太小放不下边距/间距时返回空列表
+        """
+        if page_w <= 1.0 or page_h <= 1.0:
+            return []
+        margin = self.margin_mm * MM_TO_PT
+        gap_x = self.gap_x_mm * MM_TO_PT
+        gap_y = self.gap_y_mm * MM_TO_PT
+        cell_w, cell_h = self.cell_size(page_w, page_h)
+        if cell_w <= 1.0 or cell_h <= 1.0:
+            return []
+        ext_x = (self.overlap_x_mm * MM_TO_PT + gap_x) / 2.0 if self.overlap_x_mm > 0 else 0.0
+        ext_y = (self.overlap_y_mm * MM_TO_PT + gap_y) / 2.0 if self.overlap_y_mm > 0 else 0.0
+
+        rects: list[tuple[float, float, float, float]] = []
+        for row in range(self.rows):
+            for col in range(self.cols):
+                x0 = margin + col * (cell_w + gap_x)
+                y0 = margin + row * (cell_h + gap_y)
+                x1 = x0 + cell_w
+                y1 = y0 + cell_h
+                if col > 0:
+                    x0 -= ext_x
+                if col < self.cols - 1:
+                    x1 += ext_x
+                if row > 0:
+                    y0 -= ext_y
+                if row < self.rows - 1:
+                    y1 += ext_y
+                x0, y0 = max(0.0, x0), max(0.0, y0)
+                x1, y1 = min(page_w, x1), min(page_h, y1)
+                if x1 - x0 > 1.0 and y1 - y0 > 1.0:
+                    rects.append((x0, y0, x1, y1))
+        return rects
+
+    def overlap_for(self, axis: str, page_w: float, page_h: float) -> float:
+        """某一轴（x / y）上有几列/几行；该轴方向是否真的会产生重叠（>1 格且设了重合度）。"""
+        count = self.cols if axis == "x" else self.rows
+        want = (self.overlap_x_mm if axis == "x" else self.overlap_y_mm) * MM_TO_PT
+        if count < 2 or want <= 0:
+            return 0.0
+        return want
+
+    def summary(self, page_w: float | None = None, page_h: float | None = None) -> str:
+        text = (
+            f"{self.cols}×{self.rows}，每页拆成 {self.capacity} 张 · "
+            f"外边距 {self.margin_mm:g}mm · 间距 {self.gap_x_mm:g}×{self.gap_y_mm:g}mm · "
+            f"重合度 {self.overlap_x_mm:g}×{self.overlap_y_mm:g}mm"
+        )
+        if page_w and page_h:
+            cell_w, cell_h = self.cell_size(page_w, page_h)
+            if cell_w > 1 and cell_h > 1:
+                text += f" · 每张约 {cell_w:.0f}×{cell_h:.0f}pt"
+        return text
+
+    def label(self) -> str:
+        return f"{self.name} · {self.cols}×{self.rows}"
+
+
+def default_split_templates() -> list[SplitTemplate]:
+    """内置拆分模板：均分 2×2、3×3（无外边距、无间距，横纵默认重合度各 5mm）。"""
+    return [
+        SplitTemplate(id="even_2x2", name="均分 2×2", cols=2, rows=2,
+                      overlap_x_mm=5.0, overlap_y_mm=5.0),
+        SplitTemplate(id="even_3x3", name="均分 3×3", cols=3, rows=3,
+                      overlap_x_mm=5.0, overlap_y_mm=5.0),
+    ]
+
+
+def split_templates_path() -> str:
+    return os.path.join(paths.config_dir(), "split_templates.json")
+
+
+def load_split_templates(path: str | None = None) -> list[SplitTemplate]:
+    """读取拆分模板；缺失/损坏时回退内置模板（不写盘）。"""
+    target = path or split_templates_path()
+    if not os.path.isfile(target):
+        return default_split_templates()
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError) as exc:
+        _LOG.warning("读取 split_templates.json 失败，用内置模板: %s", exc)
+        return default_split_templates()
+    items = raw.get("templates", []) if isinstance(raw, dict) else raw
+    known = {f.name for f in fields(SplitTemplate)}
+    result = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            result.append(SplitTemplate(**{k: v for k, v in item.items() if k in known}).sanitized())
+        except (TypeError, ValueError) as exc:
+            _LOG.warning("拆分模板字段非法，已跳过 %s: %s", item.get("id"), exc)
+    return result or default_split_templates()
+
+
+def save_split_templates(items: list[SplitTemplate], path: str | None = None) -> bool:
+    target = path or split_templates_path()
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump({"version": SPLIT_SCHEMA,
+                       "templates": [asdict(t.sanitized()) for t in items]},
+                      handle, ensure_ascii=False, indent=2)
+        return True
+    except OSError as exc:
+        _LOG.warning("保存拆分模板失败: %s", exc)
+        return False
+
+
 def default_templates() -> list[NupTemplate]:
     """内置模板：目前只保留发票 2×2（A4 横向）这一个。
 

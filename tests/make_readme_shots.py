@@ -104,8 +104,8 @@ def main() -> int:
     pump(100)
 
     # 4) 浅色主题主界面（同一份文档）
-    if win.theme_name != "light":
-        win.toggle_theme()
+    # 深浅色现在自动跟随系统，截图需要浅色时直接指定主题（apply_system_theme 带参数仅测试/截图用）
+    win.apply_system_theme("light")
     pump(400)
     win.canvas.set_zoom(0.34)
     win.canvas.verticalScrollBar().setValue(0)
