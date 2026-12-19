@@ -324,14 +324,43 @@ def test_ui() -> None:
     win.activateWindow()
     pump(220)
 
-    print("\n[4. 入口与布局：Ctrl+F 在工具栏下方]")
+    print("\n[4. 入口与布局：编辑菜单 + 工具栏放大镜按钮 + Ctrl+F 快捷键]")
     check("有 act_find 动作且快捷键是 Ctrl+F",
           hasattr(win, "act_find") and win.act_find.shortcut().toString() == "Ctrl+F",
           win.act_find.shortcut().toString() if hasattr(win, "act_find") else "无")
-    edit_actions = []
+    edit_menu = None
     for menu in win.findChildren(QMenu):
-        edit_actions += [a.text() for a in menu.actions()]
-    check("编辑菜单里有「搜索」", "搜索" in edit_actions)
+        if menu.title() == "编辑":
+            edit_menu = menu
+            break
+    check("「编辑」菜单里有「查找」项（同一个 act_find）",
+          edit_menu is not None and win.act_find in edit_menu.actions()
+          and win.act_find.text() == "查找",
+          win.act_find.text())
+    check("查找动作带放大镜图标（菜单/工具栏共用）",
+          not win.act_find.icon().isNull())
+    icon_img = win.act_find.icon().pixmap(24, 24).toImage()
+    zoom_img = win.act_zoom_in.icon().pixmap(24, 24).toImage()
+    ink = sum(1 for y in range(icon_img.height()) for x in range(icon_img.width())
+              if icon_img.pixelColor(x, y).alpha() > 40)
+    check("放大镜图标确实画出了线条（不是空图）", ink > 20, f"着色像素 {ink}")
+    check("查找图标与缩放图标不是同一张（放大镜里无 +/-）", icon_img != zoom_img)
+    toolbar = win.findChild(QToolBar)
+    btn_find = toolbar.widgetForAction(win.act_find)
+    check("工具栏上有查找按钮（图标+文字）",
+          btn_find is not None and btn_find.text() == "查找"
+          and btn_find.toolButtonStyle() == Qt.ToolButtonTextBesideIcon
+          and not btn_find.icon().isNull(),
+          "" if btn_find is None else f"{btn_find.text()} style={btn_find.toolButtonStyle()}")
+    check("查找按钮提示里写有快捷键 Ctrl+F",
+          btn_find is not None and "Ctrl+F" in btn_find.toolTip(), 
+          "" if btn_find is None else btn_find.toolTip())
+    win.apply_system_theme("light")
+    pump(80)
+    light_img = win.act_find.icon().pixmap(24, 24).toImage()
+    check("切浅色主题后图标重新着色（与深色不同）", light_img != icon_img)
+    win.apply_system_theme("dark")
+    pump(80)
     check("未打开文档时搜索动作为禁用", win.act_find.isEnabled() is False)
     check("搜索条默认隐藏", win.search_bar.isVisible() is False)
     win.open_search()
@@ -344,9 +373,11 @@ def test_ui() -> None:
     load_only(win, [os.path.join(SAMPLES, "sample_C_scan.pdf")])
     check("导入扫描件 1 页", len(win.model.pages) == 1)
     check("有文档后搜索动作可用", win.act_find.isEnabled() is True)
-    win.act_find.trigger()
+    check("工具栏查找按钮随之启用", btn_find is not None and btn_find.isEnabled())
+    QTest.mouseClick(btn_find, Qt.LeftButton)     # 点工具栏放大镜按钮打开搜索条
     pump(150)
-    toolbar = win.findChild(QToolBar)
+    check("点工具栏「查找」按钮 → 搜索条出现", win.search_bar.isVisible() is True
+          and win.search_mode == "image", f"visible={win.search_bar.isVisible()} mode={win.search_mode!r}")
     tb_bottom = toolbar.mapTo(win, QPoint(0, toolbar.height())).y()
     sb_top = win.search_bar.mapTo(win, QPoint(0, 0)).y()
     check("搜索条显示", win.search_bar.isVisible() is True)

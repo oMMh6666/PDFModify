@@ -281,9 +281,8 @@ class MainWindow(QMainWindow):
         self.act_redact.setToolTip("标记密文(涂黑)（Ctrl+B）：框选后彻底抹除内容")
         self.act_redact.toggled.connect(self._set_redact_mode)
 
-        self.act_find = QAction("搜索", self)
+        self.act_find = QAction("查找", self)
         self.act_find.setShortcut(QKeySequence.Find)
-        self.act_find.setToolTip("在当前文档里搜索文字（Ctrl+F）：高亮全部结果，上一条/下一条定位")
         self.act_find.triggered.connect(self.open_search)
 
         # 搜索条开着时 Esc 一律关掉搜索条（不放进菜单/工具栏，只在可见时启用，免得抢别的 Esc）
@@ -329,6 +328,7 @@ class MainWindow(QMainWindow):
                           (self.act_delete, "delete"), (self.act_nup, "nup"),
                           (self.act_split, "split"),
                           (self.act_extract, "extract"), (self.act_redact, "redact"),
+                          (self.act_find, "find"),
                           (self.act_undo, "undo"), (self.act_redo, "redo"),
                           (self.act_zoom_in, "zoom_in"), (self.act_zoom_out, "zoom_out"),
                           (self.act_fit_page, "fit"),
@@ -349,6 +349,7 @@ class MainWindow(QMainWindow):
             self.act_split: "拆分页面：把一页按行列切成多张（Ctrl+Shift+M）——拼版的反向，可设重合度",
             self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，或双击页面）",
+            self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
             self.act_undo: "撤销（Ctrl+Z）",
             self.act_redo: "重做（Ctrl+Y）",
             self.act_zoom_in: "放大（Ctrl+=）",
@@ -378,6 +379,7 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         # 撤销/重做只留在"编辑"菜单和快捷键里：放工具栏上最容易被误点，
         # 而且日常用得少，按用户要求不占工具栏位置。
+        bar.addAction(self.act_find)       # 查找：放大镜图标 + 文字，编辑菜单里同样有
         bar.addAction(self.act_delete)
         bar.addSeparator()
         bar.addAction(self.act_extract)
@@ -1281,7 +1283,7 @@ class MainWindow(QMainWindow):
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+滚轮 缩放 · "
-            "Ctrl+B 标记密文 · Ctrl+F 搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
+            "Ctrl+B 标记密文 · Ctrl+F 查找/搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
             "Del 删除页 · Ctrl+Z 撤销")
 
     def _show_error(self, title: str, exc: Exception) -> None:

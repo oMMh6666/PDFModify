@@ -89,7 +89,8 @@ README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
     模板存在 config\\split_templates.json。切出来的是矢量页，文字仍可复制；
     可以"在当前位置替换原页"（Ctrl+Z 可撤销），也可以"单独另存为新 PDF 文件"。
 11. 打印：Ctrl+P，弹出系统打印对话框；有选中页就打选中页，没选中打全部。每页按纸张比例居中适配，页面旋转一并保留。
-12. 搜索：Ctrl+F，工具栏正下方弹出搜索条。
+12. 查找 / 搜索：Ctrl+F，或点工具栏的放大镜「查找」按钮，或「编辑 → 查找」（三处等价）。
+    打开后工具栏正下方弹出搜索条。
     · 只要有任何一页含文字：显示搜索框 + 「上一条」「下一条」+「当前 / 总数」。
       边输入边高亮所有命中（黄色），当前项橙色描边并自动滚动到眼前；
       「下一条」/「上一条」（或输入框里 Enter / Shift+Enter）循环跳转；
@@ -117,7 +118,7 @@ README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
 ------
 Ctrl+O 打开（替换当前文档）   Ctrl+W 关闭当前文档   Ctrl+P 打印   Ctrl+S 保存/导出
 Ctrl+E 提取选中页   Ctrl+M 拼版   Ctrl+Shift+M 拆分页面
-Ctrl+B 标记密文(涂黑)   Ctrl+F 搜索   Ctrl+R 右转   Ctrl+Shift+R 左转   Del 删除页
+Ctrl+B 标记密文(涂黑)   Ctrl+F 查找   Ctrl+R 右转   Ctrl+Shift+R 左转   Del 删除页
 Ctrl+Z 撤销      Ctrl+Y 重做         Ctrl+A 全选
 Ctrl+滚轮 缩放   Ctrl+0 适合整页   Ctrl+9 适合宽度
 F5 重新渲染（某页显示不正常时用，会丢掉预览缓存重画）

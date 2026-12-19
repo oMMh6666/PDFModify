@@ -167,6 +167,15 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         if name == "zoom_in":
             painter.drawLine(QPointF(26, 19), QPointF(26, 33))
 
+    elif name == "find":
+        # 查找：放大镜 + 镜片里两行"文字"，和放大/缩小（镜片里是 +/-）区分开
+        painter.drawEllipse(QRectF(11, 11, 30, 30))
+        painter.drawLine(QPointF(37, 37), QPointF(53, 53))
+        lines = _pen(color, 3.4)
+        painter.setPen(lines)
+        painter.drawLine(QPointF(19, 23), QPointF(34, 23))
+        painter.drawLine(QPointF(19, 30), QPointF(29, 30))
+
     elif name == "fit":
         painter.drawRect(QRectF(14, 11, 36, 42))
         painter.setBrush(QBrush(color))
