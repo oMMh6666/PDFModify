@@ -94,6 +94,8 @@ class MainWindow(QMainWindow):
         self.model.contentChanged.connect(lambda *_: self._on_edit())
         self.model.structureChanged.connect(self._on_search_structure_changed)
         self.model.contentChanged.connect(lambda *_: self._on_search_content_changed())
+        # 撤销栈一变就同步「撤销/重做」按钮与 Ctrl+Z / Ctrl+Y 的可用状态
+        self.model.historyChanged.connect(self._refresh_actions)
 
         self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
@@ -799,7 +801,10 @@ class MainWindow(QMainWindow):
         first_batch = not self.model.pages
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            with self.model.edit("导入 PDF"):
+            # 首次打开（空 → 有页）不记撤销：撤销的根就是刚打开的这个文档，
+            # 不能 Ctrl+Z 把打开的文档整个撤回到空白/刚启动的状态。
+            # 之后拖入/追加的文件仍按普通编辑入栈，可以撤销掉（退回刚打开时的样子）。
+            with self.model.edit("导入 PDF", record=not first_batch):
                 for path in files:
                     try:
                         _info, refs = self.model.open_document(path, None)
@@ -884,12 +889,18 @@ class MainWindow(QMainWindow):
         self._flash(f"已删除 {count} 页（Ctrl+Z 可撤销）")
 
     def undo(self) -> None:
+        if not self.model.can_undo():       # 已经在撤销根（刚打开文档时的状态）：什么都不动
+            self._flash("没有可撤销的操作")
+            return
         label = self.model.undo()
         self.canvas.marks.clear()
         self.canvas.rebuild()
         self._flash(f"已撤销：{label}" if label else "没有可撤销的操作")
 
     def redo(self) -> None:
+        if not self.model.can_redo():
+            self._flash("没有可重做的操作")
+            return
         label = self.model.redo()
         self.canvas.marks.clear()
         self.canvas.rebuild()

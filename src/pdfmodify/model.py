@@ -5,6 +5,9 @@
   否则源文档页号错位，页面会串。
 - 每页有 uid，标密框、选中态、渲染缓存都以 uid 为键，排序/删页后依然稳定。
 - 撤销分两类：页面列表快照（排序/删除/旋转/拼版），以及单页内容快照（标密涂黑）。
+- 撤销的"根"是首次打开文档后的状态：第一次导入（空 → 有页）不入撤销栈，并清空历史，
+  所以 Ctrl+Z 最多撤到刚打开时的样子，不可能把打开的文档整个撤没、回到空白（刚启动软件）状态。
+  之后再拖入/追加的文件仍然算一步可撤销的导入。关闭文档（close_all）会清空撤销/重做。
 """
 
 from __future__ import annotations
@@ -163,13 +166,22 @@ class Model(QObject):
     # 编辑（全部走上下文管理器，自动压撤销栈）
     # ------------------------------------------------------------------ #
     @contextmanager
-    def edit(self, label: str) -> Iterator[None]:
+    def edit(self, label: str, *, record: bool = True) -> Iterator[None]:
+        """包住一次改动：有变化就记一步撤销。
+
+        record=False 用于"首次打开文档"：改动照样生效并通知界面，但不入撤销栈，
+        同时清空撤销/重做——让刚打开的文档成为新的撤销根（不能再撤回到空白状态）。
+        """
         before = self._snapshot()
         try:
             yield
         finally:
             if self._snapshot() != before:
-                self._push_undo(("pages", before, label))
+                if record:
+                    self._push_undo(("pages", before, label))
+                else:
+                    self._undo.clear()
+                    self._redo.clear()
                 self.structureChanged.emit()
                 self.historyChanged.emit()
 
