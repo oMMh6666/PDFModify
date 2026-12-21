@@ -741,6 +741,10 @@ def ui_tests() -> None:
     win.act_form.trigger()
     pump(300)
     fe = {x: p.widget() for x, p in canvas._form_proxies.get(uid, {}).items()}
+    check("输入框为不透明白底（不回透原 PDF 表单外观里的 ¥ 0.00）",
+          "#FFFFFF" in fe[int(fields["fill_6"].xref)].styleSheet()
+          and "rgba(47,123,246" not in fe[int(fields["fill_6"].xref)].styleSheet(),
+          fe[int(fields["fill_6"].xref)].styleSheet()[:80])
     fe[int(fields["fill_2"].xref)].setText("100")
     pump(80)
     fe[int(fields["fill_3"].xref)].setText("200")

@@ -897,14 +897,19 @@ class Canvas(QGraphicsView):
         return QRectF(min(ax, bx), min(ay, by), abs(bx - ax), abs(by - ay))
 
     def _form_widget_style(self, pixel: float, multiline: bool) -> str:
+        """填写模式的内嵌输入框样式。
+
+        背景必须是不透明纯色：画布底图里带着原 PDF 的表单默认外观（如合计栏的
+        “¥ 0.00”），半透明输入框会把它透出来和用户输入的数字叠在一起（V5.0.2）。
+        """
         cls = "QPlainTextEdit" if multiline else "QLineEdit"
         return (
-            f"{cls} {{ background-color: rgba(47,123,246,36); border: 1.5px solid #2F7BF6;"
+            f"{cls} {{ background-color: #FFFFFF; border: 1.5px solid #2F7BF6;"
             f" border-radius: 3px; padding: 0px 3px; margin: 0px; color: #111111;"
             f" font-size: {pixel:.1f}px; selection-background-color: #2F7BF6;"
             f" selection-color: #FFFFFF; }}"
-            f"{cls}:hover {{ background-color: rgba(47,123,246,60); }}"
-            f"{cls}:focus {{ background-color: rgba(255,255,255,244); border: 2px solid #1F5FD0;"
+            f"{cls}:hover {{ background-color: #F3F8FF; }}"
+            f"{cls}:focus {{ background-color: #FFFFFF; border: 2px solid #1F5FD0;"
             f" color: #000000; }}"
         )
 
