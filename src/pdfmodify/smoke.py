@@ -123,6 +123,44 @@ def run(report_path: str) -> int:
         fprobe.close()
         pdfcore.close_quietly(fdoc)
 
+        # ---- V5：自动计算（/AA /C 的 AFSimple_Calculate）与导出保留脚本 ----
+        calc_path = os.path.join(tmp, "calc.pdf")
+        cmaker = fitz.open()
+        cpage = cmaker.new_page(width=360, height=240)
+        for i, nm in enumerate(("a", "b", "total")):
+            cw = fitz.Widget()
+            cw.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+            cw.field_name = nm
+            cw.rect = fitz.Rect(30, 30 + i * 40, 150, 58 + i * 40)
+            cw.field_value = "0" if nm == "total" else ""
+            cw.text_fontsize = 10
+            cpage.add_widget(cw)
+        cmaker.save(calc_path)
+        cmaker.close()
+        cdoc = pdfcore.open_document(calc_path)
+        cby = {f.name: f for f in pdfcore.page_form_fields(cdoc, 0)}
+        cax = cdoc.get_new_xref()
+        cdoc.update_object(cax, "<<>>")
+        cdoc.xref_set_key(cax, "S", "/JavaScript")
+        cdoc.xref_set_key(cax, "JS", r'(AFSimple_Calculate\("SUM", new Array \("a", "b"\)\);)')
+        cdoc.xref_set_key(int(cby["total"].xref), "AA", f"<</C {cax} 0 R>>")
+        cdoc.xref_set_key(cdoc.pdf_catalog(), "AcroForm/CO", f"[{int(cby['total'].xref)} 0 R]")
+        cr = pdfcore.apply_form_values(cdoc, {cby["a"].xref: "1.5", cby["b"].xref: "2.5"})
+        cvals = {f.name: f.value for f in pdfcore.page_form_fields(cdoc, 0)}
+        check("自动计算：a=1.5 + b=2.5 → total=4", cr.ok == 3 and cvals.get("total") == "4",
+              f"ok={cr.ok} total={cvals.get('total')!r}")
+        cout = os.path.join(tmp, "calc_out.pdf")
+        cwritten, cproblems = pdfcore.export_pages([pdfcore.ExportItem(cdoc, 0)], cout)
+        cprobe = fitz.open(cout)
+        crules = pdfcore.form_calculations(cprobe)
+        check("自动计算：导出保留 /AA 脚本与 AcroForm /CO",
+              cwritten == 1 and not cproblems and len(crules) == 1
+              and crules[0].target == "total" and crules[0].sources == ["a", "b"]
+              and cprobe.xref_get_key(cprobe.pdf_catalog(), "AcroForm/CO")[0] == "array",
+              f"rules={crules} problems={cproblems}")
+        cprobe.close()
+        pdfcore.close_quietly(cdoc)
+
         tpls = default_templates()
         nup_path = os.path.join(tmp, "nup.pdf")
         nup_doc, sheets = pdfcore.build_nup_document(

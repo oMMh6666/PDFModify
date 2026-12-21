@@ -406,6 +406,57 @@ def core_tests() -> None:
         check("长文本自动折行成多行（≥ 3 行）", nb >= 3, f"{nb} 行")
     ms.close_all()
 
+    print("\n[11. 自动计算：合计字段随上方费用求和，导出后保留脚本与计算顺序]")
+    mc = Model()
+    _info, crefs = mc.open_document(SRC)
+    mc.insert_refs(crefs)
+    cdoc = mc.doc_of(crefs[0])
+    crules = pdfcore.form_calculations(cdoc)
+    check("读出原 PDF 的计算规则：fill_6 = SUM(fill_2..fill_5)",
+          len(crules) == 1 and crules[0].target == "fill_6" and crules[0].kind == "SUM"
+          and crules[0].sources == ["fill_2", "fill_3", "fill_4", "fill_5"], f"{crules}")
+    cf = {f.name: f for f in mc.form_fields(crefs[0])}
+    rcalc = mc.apply_form([(crefs[0], {cf["fill_2"].xref: "100", cf["fill_3"].xref: "200",
+                                       cf["fill_4"].xref: "50", cf["fill_5"].xref: "30"})])
+    cm = widget_map(mc.doc_of(crefs[0]))
+    check("填写 4 项费用后 合计(fill_6) 自动 = 380",
+          rcalc.ok == 5 and not rcalc.errors and str(cm["fill_6"].field_value) == "380",
+          f"ok={rcalc.ok} fill_6={cm['fill_6'].field_value!r} changed={rcalc.changed}")
+    mc.apply_form([(crefs[0], {cf["fill_2"].xref: "150"})])
+    cm = widget_map(mc.doc_of(crefs[0]))
+    check("只改一项费用：合计跟着重新计算 = 430", str(cm["fill_6"].field_value) == "430",
+          f"fill_6={cm['fill_6'].field_value!r}")
+    mc.apply_form([(crefs[0], {cf["fill_2"].xref: "12.5", cf["fill_3"].xref: "0.25",
+                               cf["fill_4"].xref: "", cf["fill_5"].xref: ""})])
+    cm = widget_map(mc.doc_of(crefs[0]))
+    check("小数求和与空值处理：12.5 + 0.25 = 12.75", str(cm["fill_6"].field_value) == "12.75",
+          f"fill_6={cm['fill_6'].field_value!r}")
+    check("计算函数支持千分位/货币符号与非求和规则",
+          pdfcore._parse_calc_number("¥ 1,200.50") == 1200.5
+          and pdfcore.eval_form_calculation(pdfcore.FormCalcRule("t", "SUM", ["a", "b"]), {"a": "1,000", "b": "¥ 2"}) == "1002"
+          and pdfcore.eval_form_calculation(pdfcore.FormCalcRule("t", "AVG", ["a", "b"]), {"a": "10", "b": "20"}) == "15")
+    # 导出路径：全新文档也要保留 fill_6 的 /AA 计算脚本与 AcroForm /CO
+    exp_calc = os.path.join(TMP, "export_calc.pdf")
+    cwritten, cproblems = pdfcore.export_pages(mc.export_items(), exp_calc)
+    cdoc2 = fitz.open(exp_calc)
+    cwm2 = widget_map(cdoc2)
+    crules2 = pdfcore.form_calculations(cdoc2)
+    cat2 = cdoc2.pdf_catalog()
+    co_typ, co_val = cdoc2.xref_get_key(cat2, "AcroForm/CO")
+    fill6_aa = cdoc2.xref_get_key(int(cwm2["fill_6"].xref), "AA")
+    check("导出 PDF：值保留、计算规则与 /CO 都在、出现 /JavaScript",
+          cwritten == 1 and not cproblems and str(cwm2["fill_6"].field_value) == "12.75"
+          and len(crules2) == 1 and crules2[0].target == "fill_6"
+          and co_typ == "array" and f"{int(cwm2['fill_6'].xref)} 0 R" in co_val
+          and fill6_aa[0] == "dict" and "/C " in fill6_aa[1],
+          f"problems={cproblems} rules={crules2} CO={co_typ}:{co_val} AA={fill6_aa}")
+    check("导出 PDF 的 fill_2 仍带格式化/按键脚本",
+          len(pdfcore._widget_aa_scripts(cdoc2, int(cwm2["fill_2"].xref))) >= 2
+          and "AFNumber_Format" in pdfcore._widget_aa_scripts(cdoc2, int(cwm2["fill_2"].xref)).get("F", ""),
+          f"{pdfcore._widget_aa_scripts(cdoc2, int(cwm2['fill_2'].xref))}")
+    cdoc2.close()
+    mc.close_all()
+
 
 # =========================================================================== #
 # 二、界面层（offscreen）
@@ -685,6 +736,35 @@ def ui_tests() -> None:
           and dark_pixels(epix, rects["Check Box1"]) > 8)
     edoc.close()
     app.clipboard()  # noqa: B018
+
+    print("\n[23. 填写模式界面：输入费用时「合计」输入框实时自动重算]")
+    win.act_form.trigger()
+    pump(300)
+    fe = {x: p.widget() for x, p in canvas._form_proxies.get(uid, {}).items()}
+    fe[int(fields["fill_2"].xref)].setText("100")
+    pump(80)
+    fe[int(fields["fill_3"].xref)].setText("200")
+    pump(80)
+    fe[int(fields["fill_4"].xref)].setText("50")
+    pump(80)
+    fe[int(fields["fill_5"].xref)].setText("30")
+    pump(120)
+    check("输入四项费用后，合计输入框实时显示 380",
+          fe[int(fields["fill_6"].xref)].text() == "380", fe[int(fields["fill_6"].xref)].text())
+    check("合计也计入待应用改动（费用 4 项 + 合计 1 项 = 已改 5 项）",
+          "已改 5 项" in win.form_label.text(), win.form_label.text())
+    fe[int(fields["fill_2"].xref)].setText("150")
+    pump(120)
+    check("改一项费用，合计实时变为 430", fe[int(fields["fill_6"].xref)].text() == "430",
+          fe[int(fields["fill_6"].xref)].text())
+    win.act_form.trigger()  # 退出填写模式（不应用）
+    pump(250)
+    win.act_form.trigger()
+    pump(300)
+    fe = {x: p.widget() for x, p in canvas._form_proxies.get(uid, {}).items()}
+    check("放弃填写后合计回到原值 0",
+          fe[int(fields["fill_6"].xref)].text() == "0" and fe[int(fields["fill_2"].xref)].text() == "",
+          f"fill_6={fe[int(fields['fill_6'].xref)].text()!r}")
 
     print("\n[22. 非表单 PDF：填写表单入口禁用]")
     win.close_document(ask=False)

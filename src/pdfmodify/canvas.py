@@ -20,6 +20,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap, QTrans
 from PySide6.QtWidgets import (QFrame, QGraphicsProxyWidget, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsView, QLineEdit, QPlainTextEdit)
 
+from . import pdfcore
 from .model import Model, PageRef
 from .pageitem import MIN_BOX_PT, PageItem, RedactBox
 from .render import PixmapCache, bucket_for, render_ref, render_region
@@ -84,6 +85,9 @@ class Canvas(QGraphicsView):
         self._form_widget_index: dict[object, tuple[str, int]] = {}         # QWidget -> (uid, xref)
         self._form_checked: dict[int, bool] = {}                # 复选框 xref -> 当前勾选状态
         self._form_hover_check: int | None = None
+        # 自动计算（合计等）：doc_id -> [FormCalcRule]；_form_recalcing 防止回填时递归触发
+        self._form_calc_rules: dict[int, list] = {}
+        self._form_recalcing: bool = False
 
         self._anchor_uid: str = ""
         self._drag: dict | None = None
@@ -920,6 +924,15 @@ class Canvas(QGraphicsView):
             except Exception:  # noqa: BLE001
                 fields = []
             self._form_fields[ref.uid] = fields
+            # 读一次该文档的自动计算规则（合计等字段的 /AA /C JS 脚本）
+            if ref.doc_id not in self._form_calc_rules:
+                self._form_calc_rules[ref.doc_id] = []
+                try:
+                    doc = self.model.doc_of(ref)
+                    if doc is not None:
+                        self._form_calc_rules[ref.doc_id] = pdfcore.form_calculations(doc)
+                except Exception:  # noqa: BLE001
+                    self._form_calc_rules[ref.doc_id] = []
             proxies: dict[int, QGraphicsProxyWidget] = {}
             for field in fields:
                 if not field.editable:
@@ -951,7 +964,7 @@ class Canvas(QGraphicsView):
                     widget.setToolTip(f"{field.label}（{hint}，Esc 退出填写）")
                     widget.setProperty("pmFieldXref", int(field.xref))
                     widget.installEventFilter(self)
-                    widget.textChanged.connect(lambda *_: self._emit_form_changed())
+                    widget.textChanged.connect(lambda *_: self._on_form_text_edited())
                     if not field.multiline:
                         widget.returnPressed.connect(
                             lambda u=ref.uid, x=int(field.xref): self._focus_form_relative(u, x, 1))
@@ -990,6 +1003,8 @@ class Canvas(QGraphicsView):
         self._form_widget_index = {}
         self._form_checked = {}
         self._form_hover_check = None
+        self._form_calc_rules = {}
+        self._form_recalcing = False
         self.formChanged.emit(0)
 
     def _form_editor_text(self, uid: str, xref: int) -> str | None:
@@ -1054,6 +1069,58 @@ class Canvas(QGraphicsView):
                     checks += 1
         return texts, checks
 
+    def _on_form_text_edited(self) -> None:
+        """某个内嵌输入框内容变化：先按规则回填合计等结果字段，再通知主窗更新状态。"""
+        if not self._form_recalcing:
+            self._recalc_form_fields()
+        self._emit_form_changed()
+
+    def _recalc_form_fields(self) -> None:
+        """按 PDF 自带的 /AA /C JS 规则（AFSimple_Calculate）即时重算合计等本页/本文档字段。"""
+        if self.mode != "form" or not self._form_calc_rules:
+            return
+        # doc_id -> {字段名: QWidget}
+        widgets_by_doc: dict[int, dict[str, object]] = {}
+        for ref in self.model.pages:
+            refs_proxies = self._form_proxies.get(ref.uid, {})
+            for field in self._form_fields.get(ref.uid, []):
+                if field.kind != "text":
+                    continue
+                proxy = refs_proxies.get(int(field.xref))
+                widget = proxy.widget() if proxy is not None else None
+                if widget is None:
+                    continue
+                widgets_by_doc.setdefault(ref.doc_id, {})[str(field.name or "")] = widget
+        if not widgets_by_doc:
+            return
+        self._form_recalcing = True
+        try:
+            for doc_id, rules in self._form_calc_rules.items():
+                if not rules:
+                    continue
+                name_widget = widgets_by_doc.get(doc_id)
+                if not name_widget:
+                    continue
+                values: dict[str, str] = {}
+                for name, widget in name_widget.items():
+                    values[name] = (widget.toPlainText() if isinstance(widget, QPlainTextEdit)
+                                    else widget.text() if isinstance(widget, QLineEdit) else "")
+                for rule in rules:
+                    target = name_widget.get(rule.target)
+                    if target is None:
+                        continue
+                    new_val = pdfcore.eval_form_calculation(rule, values)
+                    old_val = (target.toPlainText() if isinstance(target, QPlainTextEdit)
+                               else target.text() if isinstance(target, QLineEdit) else "")
+                    if new_val != old_val:
+                        if isinstance(target, QPlainTextEdit):
+                            target.setPlainText(new_val)
+                        elif isinstance(target, QLineEdit):
+                            target.setText(new_val)
+                    values[rule.target] = new_val
+        finally:
+            self._form_recalcing = False
+
     def _emit_form_changed(self) -> None:
         self.formChanged.emit(self.form_pending_count())
 
@@ -1061,22 +1128,26 @@ class Canvas(QGraphicsView):
         """放弃界面上还没应用的输入，恢复成 PDF 里的原值。"""
         if self.mode != "form":
             return
-        for uid, fields in self._form_fields.items():
-            item = self.items.get(uid)
-            for field in fields:
-                if not field.editable:
-                    continue
-                if field.kind == "checkbox":
-                    self._form_checked[int(field.xref)] = bool(field.value)
-                elif field.kind == "text":
-                    proxy = self._form_proxies.get(uid, {}).get(int(field.xref))
-                    widget = proxy.widget() if proxy is not None else None
-                    if isinstance(widget, QPlainTextEdit):
-                        widget.setPlainText(str(field.value or ""))
-                    elif isinstance(widget, QLineEdit):
-                        widget.setText(str(field.value or ""))
-            if item is not None:
-                item.update()
+        self._form_recalcing = True
+        try:
+            for uid, fields in self._form_fields.items():
+                item = self.items.get(uid)
+                for field in fields:
+                    if not field.editable:
+                        continue
+                    if field.kind == "checkbox":
+                        self._form_checked[int(field.xref)] = bool(field.value)
+                    elif field.kind == "text":
+                        proxy = self._form_proxies.get(uid, {}).get(int(field.xref))
+                        widget = proxy.widget() if proxy is not None else None
+                        if isinstance(widget, QPlainTextEdit):
+                            widget.setPlainText(str(field.value or ""))
+                        elif isinstance(widget, QLineEdit):
+                            widget.setText(str(field.value or ""))
+                if item is not None:
+                    item.update()
+        finally:
+            self._form_recalcing = False
         self._emit_form_changed()
 
     def _form_focus_order(self) -> list[tuple[str, int]]:

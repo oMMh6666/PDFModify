@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from typing import NamedTuple, Sequence
@@ -821,6 +822,184 @@ def _field_from_widget(page: "fitz.Page", page_no: int, w) -> FormField:
     )
 
 
+@dataclass
+class FormCalcRule:
+    """从 PDF 表单的 /AA /C JavaScript 里读出的自动计算规则（Acrobat 的 AFSimple_Calculate）。"""
+
+    target: str                    # 计算结果写入的字段名（如 fill_6 合计）
+    kind: str                      # SUM / AVG / PRD / MIN / MAX
+    sources: list[str] = field(default_factory=list)
+
+
+def _widget_aa_scripts(doc: fitz.Document, wxref: int) -> dict[str, str]:
+    """读一个控件的 /AA（额外动作）里的 JavaScript → {事件: 脚本文本}。
+
+    事件：K=Keystroke、F=Format、V=Validate、C=Calculate。只支持 /S /JavaScript 动作，
+    动作对象可以是间接引用（/<</C 335 0 R>>），靠 _action_js 取脚本。
+    """
+    out: dict[str, str] = {}
+    try:
+        typ, val = doc.xref_get_key(int(wxref), "AA")
+    except Exception:  # noqa: BLE001
+        return out
+    if typ != "dict":
+        return out
+    for m in re.finditer(r"/([A-Za-z]+)\s+(\d+)\s+0\s+R", val):
+        event, axref = m.group(1), int(m.group(2))
+        js = _action_js(doc, axref)
+        if js:
+            out[event] = js
+    return out
+
+
+def _decode_pdf_js_value(val: str) -> str:
+    """xref_get_key 返回的 JS 字符串值解码：兼容被当成字面量返回的 UTF-16 十六进制串。"""
+    s = str(val)
+    if s.startswith("<") and s.endswith(">"):
+        try:
+            raw = bytes.fromhex(s[1:-1].strip())
+        except ValueError:
+            return s
+        if raw.startswith(b"\xfe\xff"):
+            return raw[2:].decode("utf-16-be", "replace")
+        return raw.decode("utf-8", "replace")
+    return s
+
+
+def _action_js(doc: fitz.Document, act_xref: int) -> str:
+    """取 /S /JavaScript 动作对象的脚本字符串；不是 JavaScript 或取不到返回空串。"""
+    try:
+        styp, sval = doc.xref_get_key(int(act_xref), "S")
+        if styp == "name" and sval.lstrip("/") != "JavaScript":
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    # 动作对象本身是流（/JS 内容就是流）的情况
+    try:
+        stream = doc.xref_stream(int(act_xref))
+        if stream:
+            return stream.decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        jtyp, jval = doc.xref_get_key(int(act_xref), "JS")
+    except Exception:  # noqa: BLE001
+        return ""
+    if jtyp == "string":
+        return _decode_pdf_js_value(jval)
+    if jtyp == "xref":
+        try:
+            ref = int(jval.split()[0])
+        except Exception:  # noqa: BLE001
+            return ""
+        try:
+            stream = doc.xref_stream(ref)
+            if stream:
+                return stream.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            t2, v2 = doc.xref_get_key(ref, "JS")
+            if t2 == "string":
+                return _decode_pdf_js_value(v2)
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+_AF_SIMPLE_RE = re.compile(
+    r'AFSimple_Calculate\s*\(\s*"([A-Za-z]+)"\s*,\s*(?:new\s+Array\s*\(|\[)(.*?)(?:\)\s*|\]\s*)',
+    re.S | re.I)
+_CALC_KINDS = ("SUM", "AVG", "PRD", "MIN", "MAX")
+
+
+def form_calculations(doc: fitz.Document) -> list[FormCalcRule]:
+    """读出文档表单里的自动计算规则（/AA /C 里的 AFSimple_Calculate）。
+
+    目前识别 Acrobat 常见的 AFSimple_Calculate("SUM", new Array("fill_2",...))
+    写法，支持 SUM / AVG / PRD / MIN / MAX；其它自定义 JS 不执行，返回空列表。
+    """
+    rules: list[FormCalcRule] = []
+    if not doc_is_open(doc):
+        return rules
+    for pno in range(doc.page_count):
+        try:
+            widgets = list(doc.load_page(pno).widgets())
+        except Exception:  # noqa: BLE001
+            continue
+        for w in widgets:
+            try:
+                wxref = int(w.xref)
+            except Exception:  # noqa: BLE001
+                continue
+            scripts = _widget_aa_scripts(doc, wxref)
+            js = scripts.get("C", "")
+            if not js:
+                continue
+            target = str(w.field_name or "")
+            if not target or any(r.target == target for r in rules):
+                continue
+            for m in _AF_SIMPLE_RE.finditer(js):
+                kind = m.group(1).upper()
+                if kind not in _CALC_KINDS:
+                    continue
+                names = [n.strip() for n in re.findall(r'"([^"]+)"', m.group(2)) if n.strip()]
+                if not names:
+                    continue
+                rules.append(FormCalcRule(target=target, kind=kind, sources=names))
+                break
+    return rules
+
+
+def _parse_calc_number(value: object) -> float:
+    """表单值 → 数字：空/非数字当 0；容忍千分位逗号、空格、¥ ￥ $ 等符号。"""
+    if value is None:
+        return 0.0
+    s = str(value).strip()
+    if not s:
+        return 0.0
+    s = s.replace(",", "").replace("，", "").replace(" ", "")
+    for ch in ("¥", "￥", "$", "RMB", "元"):
+        s = s.replace(ch, "")
+    try:
+        return float(s)
+    except ValueError:
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
+        return float(m.group(0)) if m else 0.0
+
+
+def _format_calc_number(v: float) -> str:
+    """计算结果显示：整数不带小数点，有小数保留最多 2 位；-0 归 0。"""
+    if abs(v) < 1e-9:
+        return "0"
+    r = round(v, 2)
+    if abs(r - round(r)) < 1e-9:
+        return str(int(round(r)))
+    text = f"{r:.2f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+def eval_form_calculation(rule: FormCalcRule, values: dict[str, str]) -> str:
+    """按规则用当前各字段文本算目标字段的显示值。"""
+    nums = [_parse_calc_number(values.get(name, "")) for name in rule.sources]
+    if not nums:
+        return "0"
+    kind = rule.kind.upper()
+    if kind == "AVG":
+        out = sum(nums) / len(nums)
+    elif kind == "PRD":
+        out = 1.0
+        for n in nums:
+            out *= n
+    elif kind == "MIN":
+        out = min(nums)
+    elif kind == "MAX":
+        out = max(nums)
+    else:
+        out = sum(nums)
+    return _format_calc_number(out)
+
+
 def page_form_fields(doc: fitz.Document, page_no: int) -> list[FormField]:
     """读取一页上的所有表单控件（按文档里的先后顺序）。"""
     if not doc_is_open(doc) or not (0 <= page_no < doc.page_count):
@@ -1155,6 +1334,62 @@ def apply_form_values(doc: fitz.Document, updates: dict[int, object]) -> FormApp
             res.errors.append("暂不支持填写该类型字段")
             continue
 
+    # V5 自动计算：本次改了某条计算规则的源字段，就按最新值把结果字段一起算出来写入
+    # （原 PDF 的合计等字段靠 Acrobat 的 AFSimple_Calculate JS；这里在写入前先模拟）
+    calc_rules = form_calculations(doc)
+    if calc_rules:
+        name_xref: dict[str, int] = {}
+        for wxref, (_pno, w) in index.items():
+            if _widget_kind(w) == "text":
+                name_xref.setdefault(str(w.field_name or ""), wxref)
+        current: dict[str, str] = {}
+        for nm, wxref in name_xref.items():
+            w = index[wxref][1]
+            current[nm] = str(normalized_updates.get(wxref, w.field_value or ""))
+        changed_names = {str(index[wx][1].field_name or "") for wx in normalized_updates
+                         if _widget_kind(index[wx][1]) == "text"}
+        for rule in calc_rules:
+            if not any(s in changed_names for s in rule.sources):
+                continue
+            txref = name_xref.get(rule.target)
+            if txref is None:
+                continue
+            pno_t, tw = index[txref]
+            flags_t = _field_flags(tw)
+            if flags_t & fitz.PDF_FIELD_IS_READ_ONLY:
+                continue
+            if flags_t & (fitz.PDF_TX_FIELD_IS_PASSWORD | fitz.PDF_TX_FIELD_IS_COMB):
+                continue
+            new_val = eval_form_calculation(rule, current)
+            current[rule.target] = new_val
+            old_val = str(tw.field_value or "")
+            # 目标字段若已在本次更新里，替换它的写入任务；否则按需追加
+            replaced = False
+            for i, job in enumerate(text_jobs):
+                if job[0] == txref:
+                    if new_val == old_val:
+                        text_jobs.pop(i)
+                        normalized_updates.pop(txref, None)
+                    else:
+                        text_jobs[i] = (txref, pno_t, new_val, job[3])
+                        normalized_updates[txref] = new_val
+                    replaced = True
+                    break
+            if replaced:
+                continue
+            if new_val == old_val:
+                continue
+            try:
+                maxlen_t = int(tw.text_maxlen or 0)
+            except Exception:  # noqa: BLE001
+                maxlen_t = 0
+            if maxlen_t > 0 and len(new_val) > maxlen_t:
+                new_val = new_val[:maxlen_t]
+            text_jobs.append((txref, pno_t, new_val,
+                              bool(flags_t & fitz.PDF_TX_FIELD_IS_MULTILINE)))
+            normalized_updates[txref] = new_val
+            changed_names.add(rule.target)
+
     if not text_jobs and not check_jobs:
         return res
 
@@ -1207,8 +1442,13 @@ def apply_form_values(doc: fitz.Document, updates: dict[int, object]) -> FormApp
 def _rebuild_forms_in_export(out_doc: fitz.Document,
                              copied: Sequence[tuple[fitz.Document, int, "fitz.Page"]],
                              problems: list[str]) -> None:
-    """导出时把源页的表单控件（文本域 / 复选框）在输出页上重建，保住已填的值与中文外观。"""
+    """导出时把源页的表单控件（文本域 / 复选框）在输出页上重建，保住已填的值与中文外观。
+
+    同时把源控件上的 /AA 脚本（格式化 / 按键 / 计算）与 AcroForm 的 /CO 计算顺序
+    复制到输出文档，导出的 PDF 在 Acrobat 等阅读器里仍能自动计算（如"合计"）。
+    """
     pending_text: list[tuple[int, str, bool]] = []   # (xref, value, multiline)
+    rebuilt_links: list[tuple[fitz.Document, int, int]] = []  # (源文档, 源控件 xref, 新控件 xref)
     seq = 0
     for src_doc, src_page_no, out_page in copied:
         try:
@@ -1247,6 +1487,7 @@ def _rebuild_forms_in_export(out_doc: fitz.Document,
                 else:
                     nw.field_value = bool(_checkbox_checked(w.field_value))
                 annot = out_page.add_widget(nw)
+                rebuilt_links.append((src_doc, int(w.xref), int(annot.xref)))
                 if kind == "text":
                     pending_text.append((int(annot.xref), value,
                                          bool(flags & fitz.PDF_TX_FIELD_IS_MULTILINE)))
@@ -1254,21 +1495,112 @@ def _rebuild_forms_in_export(out_doc: fitz.Document,
                 problems.append(f"表单控件重建失败：{exc}")
                 _LOG.warning("重建控件失败 page=%s: %s", src_page_no, exc)
 
-    if not pending_text:
-        return
-    chars: set[int] = {ord("?")}
-    for _xref, value, _ml in pending_text:
-        chars.update(ord(c) for c in value if ord(c) >= 32)
-    try:
-        font_xref, font = _ensure_form_font(out_doc, out_doc[0], chars)
-    except Exception as exc:  # noqa: BLE001
-        problems.append(f"导出时嵌入中文字体失败：{exc}")
-        return
-    for wxref, value, ml in pending_text:
+    if pending_text:
+        chars: set[int] = {ord("?")}
+        for _xref, value, _ml in pending_text:
+            chars.update(ord(c) for c in value if ord(c) >= 32)
         try:
-            _write_text_widget(out_doc, wxref, value, font_xref, font, multiline=ml)
+            font_xref, font = _ensure_form_font(out_doc, out_doc[0], chars)
         except Exception as exc:  # noqa: BLE001
-            problems.append(f"导出时写入表单外观失败：{exc}")
+            problems.append(f"导出时嵌入中文字体失败：{exc}")
+        else:
+            for wxref, value, ml in pending_text:
+                try:
+                    _write_text_widget(out_doc, wxref, value, font_xref, font, multiline=ml)
+                except Exception as exc:  # noqa: BLE001
+                    problems.append(f"导出时写入表单外观失败：{exc}")
+    _copy_form_behavior(out_doc, rebuilt_links, problems)
+
+
+def _pdf_js_string(js: str) -> str:
+    """把 JS 文本写成 PDF 字符串（ASCII 用转义后的字面串，xref_get_key 可读回原文；非 ASCII 用 UTF-16 十六进制）。"""
+    try:
+        js.encode("ascii")
+    except UnicodeEncodeError:
+        return _pdf_js_hex(js)
+    escaped = js.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return "(" + escaped + ")"
+
+
+def _pdf_js_hex(js: str) -> str:
+    """把 JS 字符串写成带 BOM 的 UTF-16BE 十六进制 PDF 字符串，避免括号/反斜杠转义问题。"""
+    raw = b"\xfe\xff" + js.encode("utf-16-be", "replace")
+    return "<" + raw.hex().upper() + ">"
+
+
+def _copy_form_behavior(out_doc: fitz.Document,
+                        links: Sequence[tuple[fitz.Document, int, int]],
+                        problems: list[str]) -> None:
+    """导出时保留表单的自动计算/格式化脚本（/AA）与计算顺序（/CO）。
+
+    links: [(源文档, 源控件 xref, 输出控件 xref)]。JS 采用内联十六进制字符串写入，
+    不跨文档复制对象；脚本里的字段名引用不变，字段名在重建时保持原样。
+    """
+    if not links:
+        return
+    for src_doc, src_xref, out_xref in links:
+        scripts = _widget_aa_scripts(src_doc, src_xref)
+        if not scripts:
+            continue
+        parts = []
+        for event in ("K", "F", "V", "C"):
+            js = scripts.get(event, "")
+            if not js:
+                continue
+            # 每个事件放一个独立的间接 JavaScript 动作对象（和 Acrobat 原文件结构一致）
+            try:
+                axref = out_doc.get_new_xref()
+                out_doc.update_object(axref, "<<>>")
+                out_doc.xref_set_key(axref, "S", "/JavaScript")
+                out_doc.xref_set_key(axref, "JS", _pdf_js_string(js))
+                parts.append(f"/{event} {axref} 0 R")
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"表单脚本写入失败：{exc}")
+                _LOG.warning("写入表单动作失败 event=%s: %s", event, exc)
+        if not parts:
+            continue
+        try:
+            out_doc.xref_set_key(out_xref, "AA", "<<" + "".join(parts) + ">>")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"表单脚本保留失败：{exc}")
+            _LOG.warning("复制表单 /AA 失败 xref=%s: %s", out_xref, exc)
+
+    # 按源文档各自取 AcroForm /CO（计算顺序），映射到输出文档的新控件 xref
+    src_docs: dict[int, fitz.Document] = {}
+    by_src: dict[int, dict[int, int]] = {}
+    for src_doc, src_xref, out_xref in links:
+        key = id(src_doc)
+        src_docs[key] = src_doc
+        by_src.setdefault(key, {})[src_xref] = out_xref
+    order: list[int] = []
+    for key, src_doc in src_docs.items():
+        mapping = by_src[key]
+        try:
+            cat = src_doc.pdf_catalog()
+            typ, val = src_doc.xref_get_key(cat, "AcroForm")
+            if typ == "xref":
+                acro = int(val.split()[0])
+                ctyp, cval = src_doc.xref_get_key(acro, "CO")
+            elif typ == "dict":
+                ctyp, cval = src_doc.xref_get_key(cat, "AcroForm/CO")
+            else:
+                continue
+            if ctyp != "array":
+                continue
+            for m in re.finditer(r"(\d+)\s+0\s+R", cval):
+                ox = mapping.get(int(m.group(1)))
+                if ox is not None and ox not in order:
+                    order.append(ox)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("读取源表单 /CO 失败: %s", exc)
+    if order:
+        try:
+            cat = out_doc.pdf_catalog()
+            out_doc.xref_set_key(
+                cat, "AcroForm/CO", "[" + " ".join(f"{x} 0 R" for x in order) + "]")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"表单计算顺序保留失败：{exc}")
+            _LOG.warning("写入导出 /CO 失败: %s", exc)
 
 
 def snapshot_document(doc: fitz.Document, out_path: str) -> str:
