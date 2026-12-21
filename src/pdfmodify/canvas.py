@@ -5,7 +5,8 @@
 - 点击页面选中；Ctrl 点击加选/减选；Shift 点击范围选择；空白处拖动橡皮筋框选
 - 缩放到能同时看到多页时，每页**上方页外**的空白带里出现勾选框（勾选=选中）
 - 拖动选中页到别处：页与页之间出现灰色竖线表示落点
-- 标密模式只从工具栏按钮 / 编辑菜单（或 Ctrl+B）进入，双击页面不再触发
+- 标密模式只从工具栏按钮 / 编辑菜单（或 Ctrl+B）进入，双击页面不会进入涂黑；
+  含可填表单的文档在浏览模式下双击页面可直接进入填写模式（V5）
 - 填写表单模式（V5，工具栏 / 编辑菜单 / Ctrl+T）：文本域直接在页面上内联输入，复选框点击勾选
 """
 
@@ -42,6 +43,7 @@ class Canvas(QGraphicsView):
     filesDropped = Signal(list, int)
     modeChanged = Signal(str)
     formChanged = Signal(int)          # 待应用的填写改动数（V5）
+    pageDoubleClicked = Signal(str)    # 浏览模式下双击页面（uid）；含表单的文档由主窗口进入填写模式
 
     def __init__(self, model: Model, parent=None) -> None:
         super().__init__(parent)
@@ -1507,8 +1509,19 @@ class Canvas(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        # V5：双击页面不再进入标密（涂黑只从工具栏 / 编辑菜单 / Ctrl+B 进入）。
-        # 事件照常交给场景，输入框里双击仍然可以选词。
+        # V5：双击页面不会进入标密（涂黑只从工具栏 / 编辑菜单 / Ctrl+B 进入）。
+        # 浏览模式下双击页面会发出 pageDoubleClicked：当前文档有可填表单时，主窗口据此进入
+        # 填写模式（没有表单的文档双击无动作）；填写/标密模式下的双击照常交给场景，
+        # 输入框里双击仍然可以选词。
+        if event.button() == Qt.LeftButton and self.mode == "browse":
+            # 注意 self.items 是画布的 uid→PageItem 字典，不能调 QGraphicsView.items()
+            scene_pos = self.mapToScene(event.position().toPoint())
+            for hit in self.scene().items(scene_pos):
+                page_item = self._page_of(hit)
+                if page_item is not None:
+                    self.pageDoubleClicked.emit(page_item.ref.uid)
+                    event.accept()
+                    return
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -1811,7 +1824,8 @@ class Canvas(QGraphicsView):
         painter.drawText(QRectF(box.left() + 20, box.top() + 100, box.width() - 40, 100),
                          Qt.AlignHCenter | Qt.TextWordWrap,
                          "Ctrl+O 打开 · 支持一次拖入多个文件\n"
-                         "Ctrl+滚轮 缩放 · 拖动页面排序 · 工具栏选「标记密文」或「填写表单」")
+                         "Ctrl+滚轮 缩放 · 拖动页面排序\n"
+                         "工具栏选「标记密文」或「填写表单」 · 含表单的 PDF 双击页面可直接填写")
 
     # ------------------------------------------------------------------ #
     # 拖放文件（画布上）

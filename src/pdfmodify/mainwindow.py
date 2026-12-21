@@ -99,6 +99,7 @@ class MainWindow(QMainWindow):
         self.canvas.filesDropped.connect(self.open_files)
         self.canvas.modeChanged.connect(self._on_mode_changed)
         self.canvas.formChanged.connect(self._on_form_changed)
+        self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
         self.model.structureChanged.connect(self._on_search_structure_changed)
@@ -401,7 +402,7 @@ class MainWindow(QMainWindow):
             self.act_nup: "拼版：多页合并到一张纸（Ctrl+M）",
             self.act_split: "拆分页面：把一页按行列切成多张（Ctrl+Shift+M）——拼版的反向，可设重合度",
             self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
-            self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF",
+            self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
             self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
             self.act_undo: "撤销（Ctrl+Z）",
@@ -1098,6 +1099,18 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # 填写表单（V5）
     # ------------------------------------------------------------------ #
+    def _on_page_double_clicked(self, _uid: str) -> None:
+        """浏览模式下双击页面：当前文档有可填表单 → 进入填写模式；没有表单则无动作。
+
+        涂黑（标密）不在这里触发——它只能从工具栏 / 编辑菜单 / Ctrl+B 进入。
+        """
+        if self.canvas.mode != "browse":
+            return
+        if not self.model.has_fillable_fields() or not self.act_form.isEnabled():
+            return
+        if not self.act_form.isChecked():
+            self.act_form.setChecked(True)
+
     def _set_form_mode(self, enabled: bool) -> None:
         if enabled:
             if not self.model.pages:

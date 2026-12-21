@@ -1,6 +1,6 @@
 """V5 表单填写自检：核心层（读取 / 中文回填 / 外观渲染 / 导出保留控件 / 撤销重做）
 + 界面层（入口 / 画布内联编辑 / 复选框点击 / 应用 / 退出 / 保存自动应用），
-并回归 V5 新交互：双击页面不再进入涂黑，涂黑只能从工具栏/菜单进入。
+并回归 V5 新交互：含可填表单的 PDF 双击页面进入填写模式；普通 PDF 双击无动作；涂黑只能从工具栏/菜单进入。
 
 运行：.venv\\Scripts\\python.exe tests\\verify_v5_form.py
 """
@@ -447,25 +447,42 @@ def ui_tests() -> None:
           win.canvas.mode == "browse" and not win.act_form.isChecked() and not win.form_bar.isVisible())
     check("表单条标签：可填 18 项 · 已改 0 项", win.form_label.text() == "可填 18 项 · 已改 0 项", win.form_label.text())
 
-    print("\n[12. 双击页面不再进入涂黑]")
+    print("\n[12. 双击页面：有表单 → 进入填写模式（不是涂黑）]")
     canvas = win.canvas
+    uid = canvas.model.pages[0].uid
     item = next(iter(canvas.items.values()))
-    vp_pos = canvas.mapFromScene(item.mapToScene(item.sceneBoundingRect().center()))
+    vp_pos = canvas.mapFromScene(item.sceneBoundingRect().center())
     QTest.mouseDClick(canvas.viewport(), Qt.LeftButton, Qt.NoModifier, vp_pos)
+    pump(300)
+    check("双击含表单的页面 → 进入 form 模式、act_form 勾选、表单条出现",
+          canvas.mode == "form" and win.act_form.isChecked() and win.form_bar.isVisible(),
+          f"mode={canvas.mode} form_checked={win.act_form.isChecked()}")
+    check("双击没有进入涂黑（act_redact 未勾选、涂黑条不显示）",
+          not win.act_redact.isChecked() and not win.redact_bar.isVisible())
+    check("双击进入后 14 个内联输入框已就位", len(canvas._form_proxies.get(uid, {})) == 14,
+          str(len(canvas._form_proxies.get(uid, {}))))
+    # 在输入框里双击（选词）不会退出填写模式
+    first_editor = next(iter(canvas._form_proxies[uid].values())).widget()
+    QTest.mouseDClick(first_editor, Qt.LeftButton, Qt.NoModifier, first_editor.rect().center())
+    pump(150)
+    check("输入框里双击仍是 form 模式（照常选词）", canvas.mode == "form")
+    win.act_form.trigger()
     pump(200)
-    check("双击页面后仍为 browse，未进入涂黑", canvas.mode == "browse" and not win.act_redact.isChecked(),
-          f"mode={canvas.mode} checked={win.act_redact.isChecked()}")
-    check("双击后没有弹出涂黑提示条", not win.redact_bar.isVisible())
+    check("退出填写后回到 browse", canvas.mode == "browse" and not win.act_form.isChecked())
 
     print("\n[13. 涂黑只能从菜单/工具栏进入]")
     win.act_redact.trigger()
     pump(200)
     check("触发「标记密文」→ redact 模式、提示条出现", canvas.mode == "redact" and win.act_redact.isChecked()
           and win.redact_bar.isVisible(), f"mode={canvas.mode}")
+    # 涂黑模式下双击页面也不会切到填写模式
+    QTest.mouseDClick(canvas.viewport(), Qt.LeftButton, Qt.NoModifier, vp_pos)
+    pump(150)
+    check("涂黑模式下双击页面仍留在 redact，不切填写", canvas.mode == "redact" and not win.act_form.isChecked(),
+          f"mode={canvas.mode}")
     win.act_redact.trigger()
     pump(150)
     check("再触发一次 → 回到 browse", canvas.mode == "browse" and not win.act_redact.isChecked())
-    # 菜单项走同一 QAction：从菜单里点
     win.act_form.trigger()
     pump(250)
 
@@ -678,6 +695,16 @@ def ui_tests() -> None:
     win.act_form.trigger()
     pump(150)
     check("普通 PDF 触发不了填写模式", win.canvas.mode == "browse" and not win.form_bar.isVisible())
+    # 没有表单的 PDF：双击页面既不进填写、也不进涂黑
+    plain_canvas = win.canvas
+    plain_item = next(iter(plain_canvas.items.values()))
+    plain_vp = plain_canvas.mapFromScene(plain_item.sceneBoundingRect().center())
+    QTest.mouseDClick(plain_canvas.viewport(), Qt.LeftButton, Qt.NoModifier, plain_vp)
+    pump(200)
+    check("普通 PDF 双击页面无动作（仍 browse，不进填写也不进涂黑）",
+          plain_canvas.mode == "browse" and not win.act_form.isChecked() and not win.act_redact.isChecked()
+          and not win.form_bar.isVisible() and not win.redact_bar.isVisible(),
+          f"mode={plain_canvas.mode}")
 
     win.close_document(ask=False)
     pump(150)
