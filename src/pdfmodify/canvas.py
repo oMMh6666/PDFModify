@@ -5,7 +5,8 @@
 - 点击页面选中；Ctrl 点击加选/减选；Shift 点击范围选择；空白处拖动橡皮筋框选
 - 缩放到能同时看到多页时，每页**上方页外**的空白带里出现勾选框（勾选=选中）
 - 拖动选中页到别处：页与页之间出现灰色竖线表示落点
-- 双击页面 → 进入标密模式（保持当前缩放与滚动位置）
+- 标密模式只从工具栏按钮 / 编辑菜单（或 Ctrl+B）进入，双击页面不再触发
+- 填写表单模式（V5，工具栏 / 编辑菜单 / Ctrl+T）：文本域直接在页面上内联输入，复选框点击勾选
 """
 
 from __future__ import annotations
@@ -13,9 +14,10 @@ from __future__ import annotations
 import time
 from typing import Iterable
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QFrame, QGraphicsRectItem, QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import (QFrame, QGraphicsProxyWidget, QGraphicsRectItem, QGraphicsScene,
+                               QGraphicsView, QLineEdit, QPlainTextEdit)
 
 from .model import Model, PageRef
 from .pageitem import MIN_BOX_PT, PageItem, RedactBox
@@ -38,8 +40,8 @@ class Canvas(QGraphicsView):
     currentChanged = Signal(object)
     statusMessage = Signal(str)
     filesDropped = Signal(list, int)
-    pageDoubleClicked = Signal(str)
     modeChanged = Signal(str)
+    formChanged = Signal(int)          # 待应用的填写改动数（V5）
 
     def __init__(self, model: Model, parent=None) -> None:
         super().__init__(parent)
@@ -73,6 +75,13 @@ class Canvas(QGraphicsView):
         self._search_current: tuple[str, int] | None = None
         self.selected_box: RedactBox | None = None
         self.plain_wheel_zoom_enabled: bool = False
+        # 填写表单（V5）：进入模式时按页记一份字段快照（原始值），用户的输入/勾选都算
+        # "待应用修改"，统一由 form_pending_values() 收集，点"应用填写"才写入 PDF。
+        self._form_fields: dict[str, list] = {}                 # uid -> [FormField]
+        self._form_proxies: dict[str, dict[int, QGraphicsProxyWidget]] = {}  # uid -> {xref: proxy}
+        self._form_widget_index: dict[object, tuple[str, int]] = {}         # QWidget -> (uid, xref)
+        self._form_checked: dict[int, bool] = {}                # 复选框 xref -> 当前勾选状态
+        self._form_hover_check: int | None = None
 
         self._anchor_uid: str = ""
         self._drag: dict | None = None
@@ -188,6 +197,8 @@ class Canvas(QGraphicsView):
         if self.current_uid not in self.items:
             self.current_uid = self.model.pages[0].uid if self.model.pages else ""
         self._sync_boxes()
+        if self.mode == "form":
+            self._sync_form_overlays()
         self.relayout()
         self._apply_selection_to_items()
         self.marksChanged.emit(self.mark_count())
@@ -820,6 +831,9 @@ class Canvas(QGraphicsView):
                 self.select([focus_uid])
                 self.ensure_visible(focus_uid)
             return
+        previous = self.mode
+        if previous == "form":
+            self._clear_form_overlays()
         self.mode = mode
         if mode == "redact":
             uid = focus_uid or self.current_uid
@@ -833,6 +847,18 @@ class Canvas(QGraphicsView):
                 # 只在那一页完全离开视口时才滚过去。
                 self.ensure_visible(uid)
             self._set_cursor(Qt.CrossCursor)
+        elif mode == "form":
+            uid = focus_uid or self.current_uid
+            if not uid or uid not in self.items:
+                uid = self.model.pages[0].uid if self.model.pages else ""
+            if uid:
+                self.current_uid = uid
+                self.select([uid])
+                self.ensure_visible(uid)
+            self._sync_boxes()
+            self._build_form_overlays()
+            self._set_cursor(Qt.ArrowCursor)
+            self._focus_first_form_field(uid)
         else:
             self._select_box(None)
             self._sync_boxes()
@@ -840,6 +866,391 @@ class Canvas(QGraphicsView):
         self._vis = None
         self.modeChanged.emit(self.mode)
         self.viewport().update()
+
+    # ------------------------------------------------------------------ #
+    # 填写表单（V5）
+    # ------------------------------------------------------------------ #
+    def _visual_to_display_rect(self, ref: PageRef,
+                                rect: tuple[float, float, float, float]) -> QRectF:
+        """表单字段的视觉坐标（page.rect 空间）→ 页面条目的显示坐标（叠加用户旋转）。"""
+        pw, ph = self.model.page_size(ref)
+        rot = ref.rotate % 360
+        u0, v0, u1, v1 = rect
+
+        def mp(u: float, v: float) -> tuple[float, float]:
+            if rot == 90:
+                return ph - v, u
+            if rot == 180:
+                return pw - u, ph - v
+            if rot == 270:
+                return v, pw - u
+            return u, v
+
+        ax, ay = mp(u0, v0)
+        bx, by = mp(u1, v1)
+        return QRectF(min(ax, bx), min(ay, by), abs(bx - ax), abs(by - ay))
+
+    def _form_widget_style(self, pixel: float, multiline: bool) -> str:
+        cls = "QPlainTextEdit" if multiline else "QLineEdit"
+        return (
+            f"{cls} {{ background-color: rgba(47,123,246,36); border: 1.5px solid #2F7BF6;"
+            f" border-radius: 3px; padding: 0px 3px; margin: 0px; color: #111111;"
+            f" font-size: {pixel:.1f}px; selection-background-color: #2F7BF6;"
+            f" selection-color: #FFFFFF; }}"
+            f"{cls}:hover {{ background-color: rgba(47,123,246,60); }}"
+            f"{cls}:focus {{ background-color: rgba(255,255,255,244); border: 2px solid #1F5FD0;"
+            f" color: #000000; }}"
+        )
+
+    def _build_form_overlays(self) -> None:
+        """进入填写模式时（重新）搭建所有页的内嵌输入框与复选框状态。"""
+        self._form_fields = {}
+        self._form_proxies = {}
+        self._form_widget_index = {}
+        self._form_checked = {}
+        self._form_hover_check = None
+        for ref in self.model.pages:
+            item = self.items.get(ref.uid)
+            if item is None:
+                continue
+            try:
+                fields = list(self.model.form_fields(ref))
+            except Exception:  # noqa: BLE001
+                fields = []
+            self._form_fields[ref.uid] = fields
+            proxies: dict[int, QGraphicsProxyWidget] = {}
+            for field in fields:
+                if not field.editable:
+                    continue
+                if field.kind == "checkbox":
+                    self._form_checked[int(field.xref)] = bool(field.value)
+                elif field.kind == "text":
+                    rect = self._visual_to_display_rect(ref, field.rect)
+                    widget = QLineEdit()
+                    height = max(1.0, rect.height())
+                    if field.multiline:
+                        pixel = max(7.0, min(10.5, height * 0.14))
+                        widget.deleteLater()
+                        widget = QPlainTextEdit()
+                        widget.setPlainText(str(field.value or ""))
+                        widget.setTabChangesFocus(True)
+                        widget.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+                        widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                        widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                        widget.document().setDocumentMargin(1.0)
+                        hint = "Ctrl+Enter 跳到下一项"
+                    else:
+                        pixel = max(6.5, min(11.5, height * 0.48))
+                        widget.setText(str(field.value or ""))
+                        if field.maxlen and field.maxlen > 0:
+                            widget.setMaxLength(int(field.maxlen))
+                        hint = "Enter 跳到下一项"
+                    widget.setStyleSheet(self._form_widget_style(pixel, field.multiline))
+                    widget.setToolTip(f"{field.label}（{hint}，Esc 退出填写）")
+                    widget.setProperty("pmFieldXref", int(field.xref))
+                    widget.installEventFilter(self)
+                    widget.textChanged.connect(lambda *_: self._emit_form_changed())
+                    if not field.multiline:
+                        widget.returnPressed.connect(
+                            lambda u=ref.uid, x=int(field.xref): self._focus_form_relative(u, x, 1))
+                    proxy = QGraphicsProxyWidget(item)
+                    proxy.setWidget(widget)
+                    proxy.setPos(rect.topLeft())
+                    proxy.resize(rect.size())
+                    proxy.setZValue(60)
+                    proxies[int(field.xref)] = proxy
+                    self._form_widget_index[widget] = (ref.uid, int(field.xref))
+            self._form_proxies[ref.uid] = proxies
+        self._emit_form_changed()
+
+    def _sync_form_overlays(self) -> None:
+        """页面结构变了（撤销/删除等）后先丢掉失效页的输入框；有需要就整体重建。"""
+        if self.mode != "form":
+            return
+        valid = set(self.items)
+        if set(self._form_fields) != valid or any(uid not in self._form_fields for uid in valid):
+            self._clear_form_overlays()
+            self._build_form_overlays()
+
+    def _clear_form_overlays(self) -> None:
+        for proxies in self._form_proxies.values():
+            for proxy in proxies.values():
+                try:
+                    proxy.setParentItem(None)
+                    scene = proxy.scene()
+                    if scene is not None:
+                        scene.removeItem(proxy)
+                    proxy.deleteLater()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._form_proxies = {}
+        self._form_fields = {}
+        self._form_widget_index = {}
+        self._form_checked = {}
+        self._form_hover_check = None
+        self.formChanged.emit(0)
+
+    def _form_editor_text(self, uid: str, xref: int) -> str | None:
+        proxies = self._form_proxies.get(uid, {})
+        proxy = proxies.get(int(xref))
+        if proxy is None:
+            return None
+        widget = proxy.widget()
+        if widget is None:
+            return None
+        if isinstance(widget, QPlainTextEdit):
+            return widget.toPlainText()
+        if isinstance(widget, QLineEdit):
+            return widget.text()
+        return None
+
+    def _form_field_value(self, uid: str, field):
+        if field.kind == "checkbox":
+            return bool(self._form_checked.get(int(field.xref), bool(field.value)))
+        if field.kind == "text":
+            text = self._form_editor_text(uid, int(field.xref))
+            return str(field.value or "") if text is None else text
+        return field.value
+
+    def form_pending_values(self) -> list[tuple[PageRef, dict[int, object]]]:
+        """收集界面上相对 PDF 原值改动过的字段：[(页引用, {xref: 新值})]。"""
+        result: list[tuple[PageRef, dict[int, object]]] = []
+        if self.mode != "form":
+            return result
+        for ref in self.model.pages:
+            fields = self._form_fields.get(ref.uid)
+            if not fields:
+                continue
+            changes: dict[int, object] = {}
+            for field in fields:
+                if not field.editable:
+                    continue
+                new = self._form_field_value(ref.uid, field)
+                if field.kind == "checkbox":
+                    if bool(new) != bool(field.value):
+                        changes[int(field.xref)] = bool(new)
+                elif field.kind == "text":
+                    if str(new).replace("\r\n", "\n") != str(field.value or "").replace("\r\n", "\n"):
+                        changes[int(field.xref)] = str(new).replace("\r\n", "\n")
+            if changes:
+                result.append((ref, changes))
+        return result
+
+    def form_pending_count(self) -> int:
+        return sum(len(changes) for _ref, changes in self.form_pending_values())
+
+    def form_field_counts(self) -> tuple[int, int]:
+        """(可填文本域数, 可勾选复选框数) —— 按进入模式时的快照统计。"""
+        texts = checks = 0
+        for fields in self._form_fields.values():
+            for field in fields:
+                if not field.editable:
+                    continue
+                if field.kind == "text":
+                    texts += 1
+                elif field.kind == "checkbox":
+                    checks += 1
+        return texts, checks
+
+    def _emit_form_changed(self) -> None:
+        self.formChanged.emit(self.form_pending_count())
+
+    def reset_form_edits(self) -> None:
+        """放弃界面上还没应用的输入，恢复成 PDF 里的原值。"""
+        if self.mode != "form":
+            return
+        for uid, fields in self._form_fields.items():
+            item = self.items.get(uid)
+            for field in fields:
+                if not field.editable:
+                    continue
+                if field.kind == "checkbox":
+                    self._form_checked[int(field.xref)] = bool(field.value)
+                elif field.kind == "text":
+                    proxy = self._form_proxies.get(uid, {}).get(int(field.xref))
+                    widget = proxy.widget() if proxy is not None else None
+                    if isinstance(widget, QPlainTextEdit):
+                        widget.setPlainText(str(field.value or ""))
+                    elif isinstance(widget, QLineEdit):
+                        widget.setText(str(field.value or ""))
+            if item is not None:
+                item.update()
+        self._emit_form_changed()
+
+    def _form_focus_order(self) -> list[tuple[str, int]]:
+        order: list[tuple[str, int]] = []
+        for ref in self.model.pages:
+            for field in self._form_fields.get(ref.uid, []):
+                if field.editable and field.kind == "text" and int(field.xref) in self._form_proxies.get(ref.uid, {}):
+                    order.append((ref.uid, int(field.xref)))
+        return order
+
+    def _focus_form_relative(self, uid: str, xref: int, step: int) -> None:
+        order = self._form_focus_order()
+        if not order:
+            return
+        try:
+            index = order.index((uid, int(xref)))
+        except ValueError:
+            return
+        next_uid, next_xref = order[(index + step) % len(order)]
+        proxy = self._form_proxies.get(next_uid, {}).get(next_xref)
+        if proxy is None:
+            return
+        self.ensure_visible(next_uid)
+        proxy.setFocus(Qt.TabFocusReason)
+        widget = proxy.widget()
+        if widget is not None:
+            widget.setFocus(Qt.TabFocusReason)
+            if isinstance(widget, QLineEdit):
+                widget.selectAll()
+
+    def _focus_first_form_field(self, uid: str) -> None:
+        if not uid:
+            return
+        for field in self._form_fields.get(uid, []):
+            if field.editable and field.kind == "text" and int(field.xref) in self._form_proxies.get(uid, {}):
+                proxy = self._form_proxies[uid][int(field.xref)]
+                proxy.setFocus(Qt.OtherFocusReason)
+                widget = proxy.widget()
+                if widget is not None:
+                    widget.setFocus(Qt.OtherFocusReason)
+                return
+
+    def _handle_form_widget_key(self, obj, event) -> bool:
+        """内嵌输入框里的按键：Esc 退出填写；Tab/Enter 在字段间跳转。"""
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.set_mode("browse")
+            self.statusMessage.emit("已退出填写（未应用的修改已丢弃）")
+            return True
+        info = self._form_widget_index.get(obj)
+        if info is None:
+            return False
+        uid, xref = info
+        if key == Qt.Key_Tab:
+            self._focus_form_relative(uid, xref, 1)
+            return True
+        if key == Qt.Key_Backtab:
+            self._focus_form_relative(uid, xref, -1)
+            return True
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            multiline = isinstance(obj, QPlainTextEdit)
+            if (not multiline) or bool(event.modifiers() & Qt.ControlModifier):
+                self._focus_form_relative(uid, xref, 1)
+                return True
+        return False
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj in self._form_widget_index and event.type() == QEvent.KeyPress:
+            if self._handle_form_widget_key(obj, event):
+                return True
+        if obj in self._form_widget_index and event.type() == QEvent.FocusIn:
+            self._emit_form_changed()
+        return super().eventFilter(obj, event)
+
+    def _form_checkbox_at(self, pos: QPoint) -> tuple[str, int] | None:
+        """视口坐标下命中的复选框 -> (uid, xref)。"""
+        if self.mode != "form":
+            return None
+        for uid in self._visible():
+            item = self.items.get(uid)
+            if item is None:
+                continue
+            local = item.mapFromScene(self.mapToScene(pos))
+            if not item.page_rect_pt().contains(local):
+                continue
+            ref = item.ref
+            for field in self._form_fields.get(uid, []):
+                if not field.editable or field.kind != "checkbox":
+                    continue
+                disp = self._visual_to_display_rect(ref, field.rect).adjusted(-1.5, -1.5, 1.5, 1.5)
+                if disp.contains(local):
+                    return uid, int(field.xref)
+        return None
+
+    def _toggle_form_checkbox_at(self, pos: QPoint) -> bool:
+        hit = self._form_checkbox_at(pos)
+        if hit is None:
+            return False
+        uid, xref = hit
+        self._form_checked[xref] = not bool(self._form_checked.get(xref, False))
+        item = self.items.get(uid)
+        if item is not None:
+            item.update()
+        self._emit_form_changed()
+        return True
+
+    def _update_form_hover(self, pos: QPoint) -> None:
+        hit = self._form_checkbox_at(pos)
+        xref = hit[1] if hit else None
+        if xref != self._form_hover_check:
+            old = self._form_hover_check
+            self._form_hover_check = xref
+            self._set_cursor(Qt.PointingHandCursor if xref is not None else Qt.ArrowCursor)
+            for uid, item in self.items.items():
+                fields = self._form_fields.get(uid, [])
+                if any(int(f.xref) in (old, xref) for f in fields):
+                    item.update()
+
+    def paint_form_overlay(self, painter: QPainter, uid: str) -> None:
+        """PageItem.paint 在页面内容之上调用：填写模式下把复选框画成可点击的方框（V5）。"""
+        if self.mode != "form":
+            return
+        fields = self._form_fields.get(uid)
+        item = self.items.get(uid)
+        if not fields or item is None:
+            return
+        for field in fields:
+            if field.kind != "checkbox" or not field.editable:
+                continue
+            rect = self._visual_to_display_rect(item.ref, field.rect)
+            xref = int(field.xref)
+            checked = bool(self._form_checked.get(xref, bool(field.value)))
+            hovered = self._form_hover_check == xref
+            radius = min(3.0, rect.height() * 0.22)
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(QColor("#1F5FD0" if hovered else "#2F7BF6"), 1.4)
+            pen.setCosmetic(True)
+            if checked:
+                painter.setPen(pen)
+                painter.setBrush(QBrush(QColor("#2F7BF6")))
+            else:
+                painter.setPen(pen)
+                painter.setBrush(QBrush(QColor(255, 255, 255, 240 if not hovered else 255)))
+            painter.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), radius, radius)
+            if checked:
+                cx, cy, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+                check_pen = QPen(QColor("#FFFFFF"), 2.2)
+                check_pen.setCapStyle(Qt.RoundCap)
+                check_pen.setJoinStyle(Qt.RoundJoin)
+                check_pen.setCosmetic(True)
+                painter.setPen(check_pen)
+                painter.drawPolyline([
+                    QPointF(cx + w * 0.24, cy + h * 0.52),
+                    QPointF(cx + w * 0.44, cy + h * 0.72),
+                    QPointF(cx + w * 0.78, cy + h * 0.30),
+                ])
+            painter.restore()
+
+    def apply_form(self) -> tuple[bool, str]:
+        """把填写模式下改过的字段写进 PDF（一步撤销）。返回 (是否写入, 给用户看的说明)。"""
+        edits = self.form_pending_values()
+        if not edits:
+            return False, "没有需要应用的填写内容"
+        result = self.model.apply_form(edits)
+        if result.changed <= 0:
+            text = "填写没有写入"
+            if result.errors:
+                text += "：" + "、".join(result.errors[:3])
+            return False, text
+        # 写入成功后退出填写模式，页面按新外观重新渲染
+        self.set_mode("browse")
+        text = f"已填写 {result.changed} 项并写入 PDF（Ctrl+Z 可撤销）"
+        if result.errors:
+            text += "；部分问题：" + "、".join(result.errors[:3])
+        return True, text
 
     # ------------------------------------------------------------------ #
     # 鼠标
@@ -897,6 +1308,17 @@ class Canvas(QGraphicsView):
             return
         if event.button() != Qt.LeftButton:
             super().mousePressEvent(event)
+            return
+
+        if self.mode == "form":
+            # 复选框自己处理；其余点击交给叠在页面上的内嵌输入框（QLineEdit 等代理）
+            if self._toggle_form_checkbox_at(pos):
+                event.accept()
+                return
+            super().mousePressEvent(event)
+            if not any(w.hasFocus() for w in self._form_widget_index):
+                self.setFocus()
+            event.accept()
             return
 
         if self.mode == "browse":
@@ -998,6 +1420,11 @@ class Canvas(QGraphicsView):
             event.accept()
             return
 
+        if self.mode == "form":
+            self._update_form_hover(pos)
+            super().mouseMoveEvent(event)
+            return
+
         self._update_hover_check(pos)
         super().mouseMoveEvent(event)
 
@@ -1080,13 +1507,8 @@ class Canvas(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        if event.button() != Qt.LeftButton:
-            return
-        page = self._page_of(self.itemAt(event.position().toPoint()))
-        if page is not None and self.mode == "browse":
-            self.current_uid = page.ref.uid
-            self.select([page.ref.uid])
-            self.pageDoubleClicked.emit(page.ref.uid)
+        # V5：双击页面不再进入标密（涂黑只从工具栏 / 编辑菜单 / Ctrl+B 进入）。
+        # 事件照常交给场景，输入框里双击仍然可以选词。
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -1296,6 +1718,11 @@ class Canvas(QGraphicsView):
             self.set_mode("browse")
             event.accept()
             return
+        if event.key() == Qt.Key_Escape and self.mode == "form":
+            self.set_mode("browse")
+            self.statusMessage.emit("已退出填写（未应用的修改已丢弃）")
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ #
@@ -1384,7 +1811,7 @@ class Canvas(QGraphicsView):
         painter.drawText(QRectF(box.left() + 20, box.top() + 100, box.width() - 40, 100),
                          Qt.AlignHCenter | Qt.TextWordWrap,
                          "Ctrl+O 打开 · 支持一次拖入多个文件\n"
-                         "Ctrl+滚轮 缩放 · 拖动页面排序 · 双击页面标密")
+                         "Ctrl+滚轮 缩放 · 拖动页面排序 · 工具栏选「标记密文」或「填写表单」")
 
     # ------------------------------------------------------------------ #
     # 拖放文件（画布上）

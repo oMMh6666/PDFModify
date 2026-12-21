@@ -160,6 +160,22 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.setBrush(QBrush(color))
         painter.drawRect(QRectF(18, 24, 28, 14))
 
+    elif name == "form":
+        # 填写表单：一张表单纸 + 勾选框（已打勾）+ 输入框里的光标
+        painter.drawRect(QRectF(12, 9, 40, 46))
+        inner = _pen(color, 3.2)
+        painter.setPen(inner)
+        painter.drawRect(QRectF(18, 16, 11, 10))
+        painter.drawLine(QPointF(20.5, 21), QPointF(22.8, 23.6))
+        painter.drawLine(QPointF(22.8, 23.6), QPointF(26.6, 18.4))
+        painter.drawLine(QPointF(33, 21), QPointF(46, 21))
+        painter.drawRect(QRectF(18, 32, 28, 14))
+        caret = _pen(color, 3.0)
+        painter.setPen(caret)
+        painter.drawLine(QPointF(23, 35.5), QPointF(23, 42.5))
+        painter.drawLine(QPointF(21.2, 35.5), QPointF(24.8, 35.5))
+        painter.drawLine(QPointF(21.2, 42.5), QPointF(24.8, 42.5))
+
     elif name == "zoom_in" or name == "zoom_out":
         painter.drawEllipse(QRectF(12, 12, 28, 28))
         painter.drawLine(QPointF(38, 38), QPointF(52, 52))

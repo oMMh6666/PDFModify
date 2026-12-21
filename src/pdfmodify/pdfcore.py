@@ -24,6 +24,7 @@ from typing import NamedTuple, Sequence
 
 import fitz  # PyMuPDF
 
+from . import paths
 from .templates import NupTemplate, SplitTemplate
 
 _LOG = logging.getLogger(__name__)
@@ -269,6 +270,7 @@ def export_pages(
     opts = options or SaveOptions()
     problems: list[str] = []
     out = fitz.open()
+    copied_forms: list[tuple[fitz.Document, int, fitz.Page]] = []
     written = 0
     try:
         for index, item in enumerate(items):
@@ -281,14 +283,17 @@ def export_pages(
             rotate = (int(item.rotate) % 360 // 90) * 90
             try:
                 out.insert_pdf(item.src, from_page=item.page_no, to_page=item.page_no)
+                new_page = out[len(out) - 1]
                 if rotate:
-                    new_page = out[len(out) - 1]
                     new_page.set_rotation((new_page.rotation + rotate) % 360)
+                copied_forms.append((item.src, item.page_no, new_page))
                 written += 1
             except Exception as exc:  # noqa: BLE001
                 problems.append(f"第 {index + 1} 页复制失败：{exc}")
         if written == 0:
             raise PdfError("没有可导出的页面（全部被跳过）")
+        # insert_pdf 不复制表单控件：把源页上的文本域/复选框在输出页上重建（V5）
+        _rebuild_forms_in_export(out, copied_forms, problems)
         _save_with_encryption(out, out_path, opts, garbage=garbage)
     finally:
         close_quietly(out)
@@ -657,3 +662,619 @@ def iter_pdf_paths(args) -> list[str]:
         if os.path.isfile(path) and path.lower().endswith(".pdf"):
             result.append(path)
     return result
+
+
+# --------------------------------------------------------------------------- #
+# 表单（AcroForm）：读取 + 填写 + 用嵌入中文字体生成外观流（V5）
+# --------------------------------------------------------------------------- #
+# 实测结论（别改）：
+# 1. 很多表单字段（比如"出差申请表"）的默认字体是没嵌入的日文/泰文字体，且外观流是空的、
+#    AcroForm 也没有 /NeedAppearances —— 阅读器里点进去打字看不到字（中文更是直接消失）。
+#    所以回填时不能只写 /V，必须自己生成外观流 /AP，并嵌入带中文字形的字体子集。
+# 2. PyMuPDF 自带的 widget.update() 只会用 Base-14 字体（Helv 等），不认中文字形，
+#    "张三" 会被它画成 "三"。所以文本域走我们自己写的 /AP 生成；复选框仍用它的 update()。
+# 3. doc.subset_fonts()（MuPDF 的整文档子集化）会把这份 PDF 原有字体搞坏（页脚 "Page 1 / 1"
+#    缺字），所以绝不对整份文档调 subset_fonts；改为用 fontTools 只把要嵌入的系统中文
+#    （黑体等）按用到的字符切成几 KB 的子集再 insert_font。
+# 4. page.insert_pdf() 不复制表单控件：导出时要按源页控件在输出页上重建（_rebuild_forms_in_export）。
+
+FORM_FONT_RES = "PMF_CJK"      # 外观流 / 控件 /DR 里的字体资源名
+FORM_FONT_SIZE = 10.0          # 文本域默认字号（pt）
+FORM_MIN_FONT_SIZE = 5.5       # 单行字段放不下时自动缩小的下限
+_CJK_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\simhei.ttf",     # 黑体：无衬线，表单里最常见
+    r"C:\Windows\Fonts\Deng.ttf",       # 等线
+    r"C:\Windows\Fonts\msyh.ttc",       # 微软雅黑
+    r"C:\Windows\Fonts\simsun.ttc",     # 宋体
+    r"C:\Windows\Fonts\simkai.ttf",     # 楷体
+    r"C:\Windows\Fonts\simfang.ttf",    # 仿宋
+)
+
+
+@dataclass
+class FormField:
+    """一个可交互的表单控件（文本域 / 复选框）。坐标是视觉坐标（page.rect 空间）。"""
+
+    xref: int
+    name: str
+    kind: str                    # "text" | "checkbox" | "radio" | "combo" | "list" | "signature" | "button" | "other"
+    page_no: int
+    rect: tuple[float, float, float, float]
+    value: object                # 文本域 str；复选框 bool
+    editable: bool = False
+    readonly: bool = False
+    multiline: bool = False
+    maxlen: int = 0
+    tooltip: str = ""
+    on_state: str = ""
+
+    @property
+    def label(self) -> str:
+        """给用户看的名字：优先 /TU 提示（如"申请人"），没有就用字段名。"""
+        tip = (self.tooltip or "").strip()
+        if tip and tip.lower() != "undefined":
+            return tip
+        name = (self.name or "").strip()
+        if name and name.lower() != "undefined":
+            return name
+        return f"字段 {self.xref}"
+
+
+@dataclass
+class FormApplyResult:
+    ok: int = 0
+    changed: int = 0
+    pages: list[int] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _widget_kind(w) -> str:
+    t = int(getattr(w, "field_type", 0) or 0)
+    if t == fitz.PDF_WIDGET_TYPE_TEXT:
+        return "text"
+    if t == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+        return "checkbox"
+    if t == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
+        return "radio"
+    if t == fitz.PDF_WIDGET_TYPE_COMBOBOX:
+        return "combo"
+    if t == fitz.PDF_WIDGET_TYPE_LISTBOX:
+        return "list"
+    if t == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+        return "signature"
+    if t == fitz.PDF_WIDGET_TYPE_BUTTON:
+        return "button"
+    return "other"
+
+
+def _checkbox_checked(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    s = str(value or "").strip().lower()
+    return s not in ("", "off", "false", "no", "none", "null")
+
+
+def _field_flags(w) -> int:
+    try:
+        return int(w.field_flags or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _visual_widget_rect(page: "fitz.Page", w) -> "fitz.Rect":
+    rect = _normalized(fitz.Rect(w.rect))
+    if page.rotation % 360:
+        try:
+            mapped = rect * page.rotation_matrix
+            rect = mapped if isinstance(mapped, fitz.Rect) else fitz.Rect(mapped)
+            rect = _normalized(fitz.Rect(rect))
+        except Exception:  # noqa: BLE001
+            pass
+    return rect
+
+
+def _field_from_widget(page: "fitz.Page", page_no: int, w) -> FormField:
+    kind = _widget_kind(w)
+    flags = _field_flags(w)
+    readonly = bool(flags & fitz.PDF_FIELD_IS_READ_ONLY)
+    multiline = False
+    maxlen = 0
+    on_state = ""
+    if kind == "text":
+        multiline = bool(flags & fitz.PDF_TX_FIELD_IS_MULTILINE)
+        try:
+            maxlen = int(w.text_maxlen or 0)
+        except Exception:  # noqa: BLE001
+            maxlen = 0
+        value: object = str(w.field_value or "")
+        editable = not readonly and not (flags & (fitz.PDF_TX_FIELD_IS_PASSWORD | fitz.PDF_TX_FIELD_IS_COMB))
+    elif kind == "checkbox":
+        value = _checkbox_checked(w.field_value)
+        editable = not readonly
+        try:
+            on_state = str(w.on_state() or "")
+        except Exception:  # noqa: BLE001
+            on_state = ""
+    else:
+        value = ""
+        editable = False
+    try:
+        tooltip = str(w.field_label or "").strip()
+    except Exception:  # noqa: BLE001
+        tooltip = ""
+    rect = _visual_widget_rect(page, w)
+    return FormField(
+        xref=int(w.xref),
+        name=str(w.field_name or ""),
+        kind=kind,
+        page_no=int(page_no),
+        rect=(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)),
+        value=value,
+        editable=editable,
+        readonly=readonly,
+        multiline=multiline,
+        maxlen=maxlen,
+        tooltip=tooltip,
+        on_state=on_state,
+    )
+
+
+def page_form_fields(doc: fitz.Document, page_no: int) -> list[FormField]:
+    """读取一页上的所有表单控件（按文档里的先后顺序）。"""
+    if not doc_is_open(doc) or not (0 <= page_no < doc.page_count):
+        return []
+    out: list[FormField] = []
+    try:
+        page = doc.load_page(page_no)
+        for w in page.widgets():
+            try:
+                out.append(_field_from_widget(page, page_no, w))
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("读取控件失败 page=%s xref=%s: %s", page_no, getattr(w, "xref", "?"), exc)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("读取表单失败 page=%s: %s", page_no, exc)
+    return out
+
+
+def document_has_forms(doc: fitz.Document) -> bool:
+    """文档里有没有任何表单控件（含不支持编辑的类型——决定撤销要不要整份快照）。"""
+    if not doc_is_open(doc):
+        return False
+    for pno in range(doc.page_count):
+        try:
+            for _w in doc.load_page(pno).widgets():
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+# ---- 中文字体子集 ---- #
+def _subset_font_file(src_path: str, unicodes: set[int], out_path: str) -> bool:
+    """用 fontTools 把系统字体裁成只含 unicodes 的子集文件。失败返回 False。"""
+    try:
+        from fontTools import subset
+        from fontTools.ttLib import TTFont
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("fontTools 不可用，无法做字体子集: %s", exc)
+        return False
+    try:
+        tt = TTFont(src_path, fontNumber=0)
+        opts = subset.Options()
+        opts.name_IDs = ["*"]
+        opts.name_legacy = True
+        opts.name_languages = ["*"]
+        opts.notdef_outline = True
+        opts.recalc_bounds = True
+        if "FFTM" not in opts.drop_tables:
+            opts.drop_tables.append("FFTM")
+        sub = subset.Subsetter(options=opts)
+        sub.populate(unicodes={u for u in unicodes if 32 <= u <= 0x10FFFF})
+        # fontTools 会对被丢弃的表打 warning（如 meta），这里静音，别污染控制台
+        ft_log = logging.getLogger("fontTools")
+        old_level = ft_log.level
+        ft_log.setLevel(logging.ERROR)
+        try:
+            sub.subset(tt)
+            tt.save(out_path)
+        finally:
+            ft_log.setLevel(old_level)
+        return os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("字体子集化失败 %s: %s", src_path, exc)
+        return False
+
+
+def _ensure_form_font(doc: fitz.Document, page: "fitz.Page",
+                      unicodes: set[int]) -> tuple[int, "fitz.Font"]:
+    """给文档准备一套带中文字形的字体（子集化后嵌入），返回 (字体 xref, Font 对象)。"""
+    need = {u for u in unicodes if u >= 32}
+    need.add(ord("?"))
+    best: tuple[int, str] | None = None
+    for path in _CJK_FONT_CANDIDATES:
+        if not os.path.isfile(path):
+            continue
+        try:
+            probe = fitz.Font(fontfile=path)
+            missing = sum(1 for u in need if not probe.has_glyph(u))
+        except Exception:  # noqa: BLE001
+            continue
+        if best is None or missing < best[0]:
+            best = (missing, path)
+        if missing == 0:
+            break
+
+    if best is not None:
+        tmp_path = os.path.join(paths.cache_dir(), f"formfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+        try:
+            if _subset_font_file(best[1], need, tmp_path):
+                font = fitz.Font(fontfile=tmp_path)
+                font_xref = page.insert_font(fontname=FORM_FONT_RES, fontfile=tmp_path)
+                if int(font_xref) > 0:
+                    return int(font_xref), font
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    # 兜底：PyMuPDF 自带 CJK 字体（整字库，体积大一些，但任何 Windows 上都能用）
+    fallback = fitz.Font("cjk")
+    font_xref = page.insert_font(fontname=FORM_FONT_RES, fontbuffer=fallback.buffer)
+    return int(font_xref), fallback
+
+
+def _encode_glyphs(text: str, font: "fitz.Font") -> str:
+    """把字符串编码成 Identity-H 外观流里的字形号串（每字 4 位十六进制）。"""
+    out: list[str] = []
+    space_gid = font.has_glyph(32) or 0
+    fallback_gid = font.has_glyph(ord("?")) or 0
+    for ch in text:
+        code = ord(ch)
+        if code < 32:
+            gid = space_gid
+        else:
+            gid = font.has_glyph(code) or fallback_gid
+        if gid:
+            out.append(f"{int(gid):04x}")
+    return "".join(out)
+
+
+def _wrap_lines(text: str, font: "fitz.Font", fontsize: float, max_width: float) -> list[str]:
+    """多行文本域按宽度折行（逐字符贪心折，中英文都适用）。"""
+    lines: list[str] = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not raw:
+            lines.append("")
+            continue
+        cur = ""
+        cur_w = 0.0
+        for ch in raw:
+            try:
+                cw = float(font.text_length(ch, fontsize=fontsize))
+            except Exception:  # noqa: BLE001
+                cw = fontsize
+            if cur and cur_w + cw > max_width:
+                lines.append(cur)
+                cur, cur_w = "", 0.0
+            cur += ch
+            cur_w += cw
+        lines.append(cur)
+    return lines
+
+
+def _text_appearance_stream(value: str, width: float, height: float, font: "fitz.Font",
+                            fontsize: float, multiline: bool) -> bytes:
+    """生成文本域的 /AP 外观流（/Tx BMC ... EMC 包裹，字体就是嵌入的子集中文字体）。"""
+    pad = 2.0
+    asc = abs(float(getattr(font, "ascender", 0.86) or 0.86))
+    desc = abs(float(getattr(font, "descender", -0.14) or -0.14))
+    asc = min(max(asc, 0.6), 1.05)
+    desc = min(max(desc, 0.05), 0.35)
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    parts = ["/Tx BMC\n", "q\n", "1 w\n",
+             f"1 1 {max(0.0, width - 2.0):.4f} {max(0.0, height - 2.0):.4f} re\n", "W\nn\n"]
+    if multiline:
+        avail = max(6.0, width - 2.0 * pad - 1.0)
+        lines = _wrap_lines(text, font, fontsize, avail)
+        step = fontsize * 1.18
+        baseline = height - pad - asc * fontsize
+        parts.append(f"BT\n0 g\n{pad:.2f} {baseline:.2f} Td\n/{FORM_FONT_RES} {fontsize:.2f} Tf\n")
+        for i, line in enumerate(lines):
+            if i:
+                parts.append(f"0 -{step:.2f} Td\n")
+            if line:
+                parts.append(f"<{_encode_glyphs(line, font)}> Tj\n")
+        parts.append("ET\n")
+    else:
+        single = " ".join(s for s in text.split("\n") if s) if "\n" in text else text
+        avail = max(6.0, width - 2.0 * pad - 1.0)
+        fs = float(fontsize)
+        try:
+            while fs > FORM_MIN_FONT_SIZE and font.text_length(single, fontsize=fs) > avail:
+                fs -= 0.5
+        except Exception:  # noqa: BLE001
+            pass
+        fs = max(FORM_MIN_FONT_SIZE, fs)
+        baseline = max(0.5, height / 2.0 - (asc - desc) / 2.0 * fs)
+        parts.append(f"BT\n0 g\n{pad:.2f} {baseline:.2f} Td\n/{FORM_FONT_RES} {fs:.2f} Tf\n")
+        if single:
+            parts.append(f"<{_encode_glyphs(single, font)}> Tj\n")
+        parts.append("ET\n")
+    parts.append("Q\nEMC\n")
+    return "".join(parts).encode("latin-1")
+
+
+def _raw_widget_rect(doc: fitz.Document, wxref: int) -> tuple[float, float, float, float] | None:
+    try:
+        kind, raw = doc.xref_get_key(int(wxref), "Rect")
+    except Exception:  # noqa: BLE001
+        return None
+    if kind != "array":
+        return None
+    try:
+        nums = [float(x) for x in raw.strip("[] ").split()]
+    except ValueError:
+        return None
+    if len(nums) != 4:
+        return None
+    x0, y0, x1, y1 = nums
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+
+def _normalize_widget_rect(doc: fitz.Document, wxref: int) -> tuple[float, float, float, float] | None:
+    """把颠倒的 /Rect（原表单里 4 个费用字段上下写反了）写回规范顺序。"""
+    rect = _raw_widget_rect(doc, wxref)
+    if rect is None:
+        return None
+    x0, y0, x1, y1 = rect
+    try:
+        _kind, raw = doc.xref_get_key(int(wxref), "Rect")
+        nums = [float(x) for x in raw.strip("[] ").split()]
+        if nums[0] > nums[2] or nums[1] > nums[3]:
+            doc.xref_set_key(int(wxref), "Rect", f"[{x0:.4f} {y0:.4f} {x1:.4f} {y1:.4f}]")
+    except Exception:  # noqa: BLE001
+        pass
+    return rect
+
+
+def _value_xref(doc: fitz.Document, wxref: int) -> int:
+    """字段值应该写到哪个对象上：独立父域写 /Parent，合并的域直接写控件本身。"""
+    try:
+        kind, val = doc.xref_get_key(int(wxref), "Parent")
+        if kind == "xref":
+            parent = int(val.split()[0])
+            if doc.xref_get_key(parent, "T")[0] != "null" or doc.xref_get_key(parent, "FT")[0] != "null":
+                return parent
+    except Exception:  # noqa: BLE001
+        pass
+    return int(wxref)
+
+
+def _write_text_widget(doc: fitz.Document, wxref: int, value: str, font_xref: int,
+                       font: "fitz.Font", *, multiline: bool = False,
+                       fontsize: float = FORM_FONT_SIZE) -> None:
+    """把文本值写进控件：/V + 自己生成的中文外观流 /AP + /DA + /DR。"""
+    rect = _normalize_widget_rect(doc, wxref)
+    if rect is None:
+        raise PdfError("控件缺少有效的矩形")
+    x0, y0, x1, y1 = rect
+    width = max(1.0, x1 - x0)
+    height = max(1.0, y1 - y0)
+    stream = _text_appearance_stream(value, width, height, font, fontsize, multiline)
+    ap = doc.get_new_xref()
+    doc.update_object(ap, "<<>>")
+    doc.update_stream(ap, stream)
+    doc.xref_set_key(ap, "Type", "/XObject")
+    doc.xref_set_key(ap, "Subtype", "/Form")
+    doc.xref_set_key(ap, "FormType", "1")
+    doc.xref_set_key(ap, "BBox", f"[0 0 {width:.4f} {height:.4f}]")
+    doc.xref_set_key(ap, "Matrix", "[1 0 0 1 0 0]")
+    doc.xref_set_key(ap, "Resources",
+                     f"<</Font <</{FORM_FONT_RES} {int(font_xref)} 0 R>> /ProcSet [/PDF /Text]>>")
+    vxref = _value_xref(doc, wxref)
+    doc.xref_set_key(int(wxref), "AP", f"<</N {ap} 0 R>>")
+    doc.xref_set_key(int(wxref), "DR", f"<</Font <</{FORM_FONT_RES} {int(font_xref)} 0 R>>>>")
+    doc.xref_set_key(vxref, "DA", f"(0 g /{FORM_FONT_RES} {float(fontsize):.2f} Tf)")
+    doc.xref_set_key(vxref, "V", fitz.get_pdf_str(str(value)))
+
+
+def _write_checkbox(doc: fitz.Document, page_no: int, wxref: int, checked: bool) -> bool:
+    for w in doc.load_page(page_no).widgets():
+        if int(w.xref) == int(wxref):
+            w.field_value = bool(checked)
+            w.update()
+            return True
+    return False
+
+
+def apply_form_values(doc: fitz.Document, updates: dict[int, object]) -> FormApplyResult:
+    """把一批字段的新值写进文档（一次调用 = 一份文档、可跨多页）。
+
+    updates: {控件 xref: 新值}，文本域 str、复选框 bool。没变化的字段跳过。
+    只改内存里的文档，落盘由导出完成。
+    """
+    res = FormApplyResult()
+    if not doc_is_open(doc) or not updates:
+        return res
+    index: dict[int, tuple[int, object]] = {}
+    for pno in range(doc.page_count):
+        try:
+            for w in doc.load_page(pno).widgets():
+                index[int(w.xref)] = (pno, w)
+        except Exception:  # noqa: BLE001
+            continue
+
+    text_jobs: list[tuple[int, int, str, bool]] = []
+    check_jobs: list[tuple[int, int, bool]] = []
+    normalized_updates: dict[int, object] = {}
+    for raw_xref, value in updates.items():
+        try:
+            wxref = int(raw_xref)
+        except (TypeError, ValueError):
+            continue
+        item = index.get(wxref)
+        if item is None:
+            res.errors.append("有字段已不存在（可能被其它操作改过）")
+            continue
+        pno, w = item
+        kind = _widget_kind(w)
+        flags = _field_flags(w)
+        if kind == "text":
+            if flags & fitz.PDF_FIELD_IS_READ_ONLY:
+                res.errors.append("只读字段不能填写")
+                continue
+            if flags & (fitz.PDF_TX_FIELD_IS_PASSWORD | fitz.PDF_TX_FIELD_IS_COMB):
+                res.errors.append("不支持填写密码域/组合域")
+                continue
+            s = "" if value is None else str(value)
+            s = s.replace("\r\n", "\n").replace("\r", "\n")
+            try:
+                maxlen = int(w.text_maxlen or 0)
+            except Exception:  # noqa: BLE001
+                maxlen = 0
+            if maxlen > 0 and len(s) > maxlen:
+                s = s[:maxlen]
+            old = str(w.field_value or "")
+            if s == old:
+                continue
+            text_jobs.append((wxref, pno, s, bool(flags & fitz.PDF_TX_FIELD_IS_MULTILINE)))
+            normalized_updates[wxref] = s
+        elif kind == "checkbox":
+            if flags & fitz.PDF_FIELD_IS_READ_ONLY:
+                res.errors.append("只读复选框不能修改")
+                continue
+            target = bool(value)
+            if target == _checkbox_checked(w.field_value):
+                continue
+            check_jobs.append((wxref, pno, target))
+            normalized_updates[wxref] = target
+        else:
+            res.errors.append("暂不支持填写该类型字段")
+            continue
+
+    if not text_jobs and not check_jobs:
+        return res
+
+    # 字体子集要覆盖：文档里所有文本域的最终值（旧值 + 本次新值），
+    # 这样多页一次保存/重复填写都不会出现缺字。
+    chars: set[int] = set()
+    for wxref, (_pno, w) in index.items():
+        if _widget_kind(w) != "text" or _field_flags(w) & (fitz.PDF_TX_FIELD_IS_PASSWORD | fitz.PDF_TX_FIELD_IS_COMB):
+            continue
+        val = normalized_updates.get(wxref, w.field_value)
+        if isinstance(val, str):
+            chars.update(ord(c) for c in val if ord(c) >= 32)
+    for _wxref, _pno, s, _ml in text_jobs:
+        chars.update(ord(c) for c in s if ord(c) >= 32)
+
+    font_xref = 0
+    font: "fitz.Font | None" = None
+    if text_jobs:
+        try:
+            font_page = doc.load_page(text_jobs[0][1])
+            font_xref, font = _ensure_form_font(doc, font_page, chars)
+        except Exception as exc:  # noqa: BLE001
+            res.errors.append(f"嵌入中文字体失败：{exc}")
+            return res
+
+    touched: set[int] = set()
+    for wxref, pno, target in check_jobs:
+        try:
+            if _write_checkbox(doc, pno, wxref, target):
+                res.ok += 1
+                res.changed += 1
+                touched.add(int(pno))
+            else:
+                res.errors.append("复选框写入失败")
+        except Exception as exc:  # noqa: BLE001
+            res.errors.append(f"复选框写入失败：{exc}")
+    if font is not None:
+        for wxref, pno, s, ml in text_jobs:
+            try:
+                _write_text_widget(doc, wxref, s, font_xref, font, multiline=ml)
+                res.ok += 1
+                res.changed += 1
+                touched.add(int(pno))
+            except Exception as exc:  # noqa: BLE001
+                res.errors.append(f"文本域写入失败：{exc}")
+    res.pages = sorted(touched)
+    return res
+
+
+def _rebuild_forms_in_export(out_doc: fitz.Document,
+                             copied: Sequence[tuple[fitz.Document, int, "fitz.Page"]],
+                             problems: list[str]) -> None:
+    """导出时把源页的表单控件（文本域 / 复选框）在输出页上重建，保住已填的值与中文外观。"""
+    pending_text: list[tuple[int, str, bool]] = []   # (xref, value, multiline)
+    seq = 0
+    for src_doc, src_page_no, out_page in copied:
+        try:
+            widgets = list(src_doc.load_page(src_page_no).widgets())
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("导出读取控件失败: %s", exc)
+            continue
+        for w in widgets:
+            seq += 1
+            try:
+                kind = _widget_kind(w)
+                if kind not in ("text", "checkbox"):
+                    continue
+                flags = _field_flags(w)
+                if kind == "text" and flags & (fitz.PDF_TX_FIELD_IS_PASSWORD | fitz.PDF_TX_FIELD_IS_COMB):
+                    continue
+                nw = fitz.Widget()
+                nw.field_name = str(w.field_name or f"field_{seq}")
+                nw.field_type = (fitz.PDF_WIDGET_TYPE_TEXT if kind == "text"
+                                 else fitz.PDF_WIDGET_TYPE_CHECKBOX)
+                nw.rect = _normalized(fitz.Rect(w.rect))
+                nw.field_flags = flags
+                try:
+                    nw.field_label = str(w.field_label or "")
+                except Exception:  # noqa: BLE001
+                    pass
+                if kind == "text":
+                    value = str(w.field_value or "")
+                    try:
+                        if int(w.text_maxlen or 0) > 0:
+                            nw.text_maxlen = int(w.text_maxlen)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    nw.field_value = value
+                    nw.text_fontsize = FORM_FONT_SIZE
+                else:
+                    nw.field_value = bool(_checkbox_checked(w.field_value))
+                annot = out_page.add_widget(nw)
+                if kind == "text":
+                    pending_text.append((int(annot.xref), value,
+                                         bool(flags & fitz.PDF_TX_FIELD_IS_MULTILINE)))
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"表单控件重建失败：{exc}")
+                _LOG.warning("重建控件失败 page=%s: %s", src_page_no, exc)
+
+    if not pending_text:
+        return
+    chars: set[int] = {ord("?")}
+    for _xref, value, _ml in pending_text:
+        chars.update(ord(c) for c in value if ord(c) >= 32)
+    try:
+        font_xref, font = _ensure_form_font(out_doc, out_doc[0], chars)
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"导出时嵌入中文字体失败：{exc}")
+        return
+    for wxref, value, ml in pending_text:
+        try:
+            _write_text_widget(out_doc, wxref, value, font_xref, font, multiline=ml)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"导出时写入表单外观失败：{exc}")
+
+
+def snapshot_document(doc: fitz.Document, out_path: str) -> str:
+    """整份文档快照（保留表单控件与已填外观），给"填写表单"撤销/重做用。"""
+    try:
+        doc.save(out_path, garbage=1, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"文档快照失败：{exc}") from exc
+    return out_path

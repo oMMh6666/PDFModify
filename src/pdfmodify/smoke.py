@@ -74,6 +74,55 @@ def run(report_path: str) -> int:
         written, problems = pdfcore.export_pages([pdfcore.ExportItem(doc, 0)], plain)
         check("导出普通 PDF", written == 1 and os.path.isfile(plain) and not problems)
 
+        # ---- V5：AcroForm 表单读取 + 中文回填 + 导出保留控件（需要 fontTools 子集字体）----
+        form_path = os.path.join(tmp, "form.pdf")
+        maker = fitz.open()
+        fpage = maker.new_page(width=420, height=300)
+        fpage.insert_text((30, 30), "FORM SMOKE", fontsize=12)
+        tw = fitz.Widget()
+        tw.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+        tw.field_name = "name"
+        tw.field_label = "姓名"
+        tw.rect = fitz.Rect(40, 60, 320, 84)
+        tw.field_value = ""
+        tw.text_fontsize = 11
+        fpage.add_widget(tw)
+        cw = fitz.Widget()
+        cw.field_type = fitz.PDF_WIDGET_TYPE_CHECKBOX
+        cw.field_name = "agree"
+        cw.rect = fitz.Rect(40, 100, 58, 118)
+        cw.field_value = False
+        fpage.add_widget(cw)
+        maker.save(form_path)
+        maker.close()
+
+        fdoc = pdfcore.open_document(form_path)
+        fields = pdfcore.page_form_fields(fdoc, 0)
+        by_name = {f.name: f for f in fields}
+        check("表单识别：文本域 + 复选框", len(fields) == 2 and "name" in by_name and "agree" in by_name,
+              str([f.name for f in fields]))
+        fres = pdfcore.apply_form_values(fdoc, {by_name["name"].xref: "张三丰", by_name["agree"].xref: True})
+        check("表单回填：中文文本 + 复选框", fres.ok == 2 and not fres.errors, f"ok={fres.ok} {fres.errors}")
+        fpix = pdfcore.render_page_pixmap(fdoc, 0, 840)   # 420pt 宽 → 2 倍像素
+        ink = 0
+        for y in range(int(60 * 2), min(fpix.height, int(84 * 2))):
+            for x in range(int(40 * 2), min(fpix.width, int(320 * 2))):
+                r, g, b = fpix.pixel(x, y)
+                if r < 120 and g < 120 and b < 120:
+                    ink += 1
+        check("表单回填：中文外观真的渲染出墨迹", ink > 40, f"{ink} px")
+        check("表单回填：文字可提取（读到已填中文）", "张三丰" in fdoc[0].get_text())
+        fplain = os.path.join(tmp, "form_out.pdf")
+        fwritten, fproblems = pdfcore.export_pages([pdfcore.ExportItem(fdoc, 0)], fplain)
+        fprobe = fitz.open(fplain)
+        fw = {w.field_name: w for w in fprobe.load_page(0).widgets()}
+        check("表单导出：控件与已填值保留",
+              fwritten == 1 and not fproblems and len(fw) == 2
+              and fw["name"].field_value == "张三丰" and pdfcore._checkbox_checked(fw["agree"].field_value),
+              f"widgets={len(fw)} problems={fproblems}")
+        fprobe.close()
+        pdfcore.close_quietly(fdoc)
+
         tpls = default_templates()
         nup_path = os.path.join(tmp, "nup.pdf")
         nup_doc, sheets = pdfcore.build_nup_document(

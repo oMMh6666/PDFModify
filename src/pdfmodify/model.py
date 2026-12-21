@@ -70,6 +70,10 @@ class Model(QObject):
         self._redo: list[tuple] = []
         self._versions: dict[tuple[int, int], int] = {}
         self._sizes: dict[tuple[int, int], tuple[float, float]] = {}
+        # 表单字段缓存：(doc_id, page_no, version) -> [FormField]；版本一变自然失效
+        self._form_cache: dict[tuple[int, int, int], list[pdfcore.FormField]] = {}
+        # 每份文档是否含可填写控件：doc_id -> bool（撤销还原会清掉重算）
+        self._fillable_cache: dict[int, bool] = {}
         self._tmp_seq = 0
 
     # ------------------------------------------------------------------ #
@@ -127,6 +131,8 @@ class Model(QObject):
         # 同一源页可能被多个 PageRef 引用，全部要失效
         self._versions[key] = self._versions.get(key, 0) + 1
         self._sizes.pop(key, None)
+        for cache_key in [k for k in self._form_cache if k[0] == doc_id and k[1] == page_no]:
+            self._form_cache.pop(cache_key, None)
         self.contentChanged.emit(doc_id, page_no)
 
     def find(self, uid: str) -> PageRef | None:
@@ -256,9 +262,15 @@ class Model(QObject):
         doc = self.doc_of(ref)
         if doc is None:
             return []
+        # 带表单控件的文档：单页快照 insert_pdf 复制不了控件，撤销会把表单弄丢，
+        # 所以改用整份文档快照（体积大一点，但控件/已填内容原样保留）。
+        has_forms = pdfcore.document_has_forms(doc)
         snap = self.snapshot_path("redact")
         try:
-            pdfcore.snapshot_page(doc, ref.page_no, snap)
+            if has_forms:
+                pdfcore.snapshot_document(doc, snap)
+            else:
+                pdfcore.snapshot_page(doc, ref.page_no, snap)
         except pdfcore.PdfError as exc:
             _LOG.warning("标密快照失败: %s", exc)
             snap = ""
@@ -268,10 +280,110 @@ class Model(QObject):
             outcomes.append(pdfcore.redact_region(doc, ref.page_no, fitz.Rect(x, y, x + w, y + h)))
 
         if snap:
-            self._push_undo(("page", ref.doc_id, ref.page_no, snap, "标密"))
+            if has_forms:
+                self._push_undo(("docform", [(ref.doc_id, (ref.page_no,), snap)], "标密"))
+            else:
+                self._push_undo(("page", ref.doc_id, ref.page_no, snap, "标密"))
             self.historyChanged.emit()
         self.bump(ref.doc_id, ref.page_no)
         return outcomes
+
+    # ------------------------------------------------------------------ #
+    # 表单填写（V5）
+    # ------------------------------------------------------------------ #
+    def form_fields(self, ref: PageRef) -> list[pdfcore.FormField]:
+        """一页上的表单控件列表（带缓存，随页版本失效）。"""
+        doc = self.doc_of(ref)
+        if doc is None:
+            return []
+        key = (ref.doc_id, ref.page_no, self.version(ref.doc_id, ref.page_no))
+        cached = self._form_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            fields = pdfcore.page_form_fields(doc, ref.page_no)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("读取表单失败 doc=%s page=%s: %s", ref.doc_id, ref.page_no, exc)
+            fields = []
+        if len(self._form_cache) > 256:
+            self._form_cache.clear()
+        self._form_cache[key] = fields
+        return fields
+
+    def _drop_form_cache(self, doc_id: int) -> None:
+        for cache_key in [k for k in self._form_cache if k[0] == doc_id]:
+            self._form_cache.pop(cache_key, None)
+        self._fillable_cache.pop(doc_id, None)
+
+    def has_fillable_fields(self) -> bool:
+        """当前打开的文档里有没有可填写的表单字段（文本域 / 复选框）。"""
+        for doc_id in list(self._docs):
+            cached = self._fillable_cache.get(doc_id)
+            if cached is None:
+                info = self._docs.get(doc_id)
+                cached = False
+                if info is not None:
+                    for pno in range(info.doc.page_count):
+                        try:
+                            if any(f.editable for f in pdfcore.page_form_fields(info.doc, pno)):
+                                cached = True
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+                self._fillable_cache[doc_id] = cached
+            if cached:
+                return True
+        return False
+
+    def apply_form(self, edits: list[tuple[PageRef, dict[int, object]]]) -> pdfcore.FormApplyResult:
+        """把界面里填好的值写入文档。
+
+        edits: [(页引用, {控件 xref: 新值})]，一次调用（可跨多页/多文档）算一步撤销。
+        撤销用整份文档快照（("docform", ...)），因为单页快照保不住表单控件。
+        """
+        result = pdfcore.FormApplyResult()
+        if not edits:
+            return result
+        grouped: dict[int, list] = {}
+        for ref, values in edits:
+            doc = self.doc_of(ref)
+            if doc is None or not values:
+                continue
+            if ref.doc_id not in grouped:
+                grouped[ref.doc_id] = [doc, {}, set()]
+            grouped[ref.doc_id][1].update(values)
+            grouped[ref.doc_id][2].add(ref.page_no)
+        if not grouped:
+            return result
+
+        branches: list[tuple[int, tuple[int, ...], str]] = []
+        touched: list[tuple[int, list[int]]] = []
+        for doc_id, (doc, updates, pages) in grouped.items():
+            snap = self.snapshot_path("form")
+            try:
+                pdfcore.snapshot_document(doc, snap)
+            except pdfcore.PdfError as exc:
+                _LOG.warning("表单快照失败: %s", exc)
+                snap = ""
+            one = pdfcore.apply_form_values(doc, updates)
+            result.ok += one.ok
+            result.changed += one.changed
+            result.errors.extend(one.errors)
+            if not one.changed:
+                continue
+            pages.update(one.pages)
+            ordered = tuple(sorted(pages))
+            if snap:
+                branches.append((doc_id, ordered, snap))
+            touched.append((doc_id, list(ordered)))
+        if branches:
+            self._push_undo(("docform", branches, "填写表单"))
+            self.historyChanged.emit()
+        for doc_id, pages in touched:
+            self._drop_form_cache(doc_id)
+            for pno in pages:
+                self.bump(doc_id, pno)
+        return result
 
     def export_items(self, refs: Iterable[PageRef] | None = None) -> list[pdfcore.ExportItem]:
         refs = list(refs if refs is not None else self._pages)
@@ -317,6 +429,38 @@ class Model(QObject):
             self.structureChanged.emit()
             return label
 
+        if entry[0] == "docform":
+            # 整份文档快照（填写表单 / 带表单文档的涂黑）：换回旧文档对象，同时把当前状态存成反向快照
+            _, branches, label = entry
+            current: list[tuple[int, tuple[int, ...], str]] = []
+            restored_pages: list[tuple[int, int]] = []
+            for doc_id, page_nos, snap_path in branches:
+                info = self._docs.get(doc_id)
+                if info is None:
+                    continue
+                cur_snap = self.snapshot_path("undo")
+                try:
+                    pdfcore.snapshot_document(info.doc, cur_snap)
+                    new_doc = pdfcore.open_document(snap_path)
+                except pdfcore.PdfError as exc:
+                    _LOG.warning("撤销/重做表单失败: %s", exc)
+                    continue
+                old_doc = info.doc
+                info.doc = new_doc
+                pdfcore.close_quietly(old_doc)
+                current.append((doc_id, tuple(page_nos), cur_snap))
+                self._drop_form_cache(doc_id)
+                for pno in page_nos:
+                    restored_pages.append((doc_id, int(pno)))
+            target = self._redo if to_redo else self._undo
+            if current:
+                target.append(("docform", current, label))
+            for doc_id, pno in restored_pages:
+                self._versions[(doc_id, pno)] = self._versions.get((doc_id, pno), 0) + 1
+                self._sizes.pop((doc_id, pno), None)
+                self.contentChanged.emit(doc_id, pno)
+            return label
+
         _, doc_id, page_no, snap_path, label = entry
         info = self._docs.get(doc_id)
         if info is None:
@@ -341,6 +485,8 @@ class Model(QObject):
         self._pages.clear()
         self._sizes.clear()
         self._versions.clear()
+        self._form_cache.clear()
+        self._fillable_cache.clear()
         # 撤销栈里存的是已关闭文档的页引用/快照，留着会指向关掉的文档
         self._undo.clear()
         self._redo.clear()

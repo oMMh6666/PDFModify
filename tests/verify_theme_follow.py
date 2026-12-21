@@ -82,8 +82,9 @@ def main() -> int:
     for m in win.findChildren(QMenu):
         texts += [a.text() for a in m.actions()]
     check("没有任何菜单项提到 深色/浅色/主题", not any(("深色" in t or "浅色" in t or "主题" in t) for t in texts), str(texts))
-    check("没有任何动作占用 Ctrl+T", not any((a.shortcut().toString() or "") == "Ctrl+T" for a in win.actions()),
-          str([a.shortcut().toString() for a in win.actions() if a.shortcut().toString()]))
+    ctrl_t = [a for a in win.actions() if (a.shortcut().toString() or "") == "Ctrl+T"]
+    check("Ctrl+T 只绑定「填写表单」（V5 起），不是主题切换", len(ctrl_t) == 1 and ctrl_t[0] is win.act_form,
+          str([a.text() for a in ctrl_t]))
     check("窗口初始主题 = 系统主题", win.theme_name == theme.system_theme(), win.theme_name)
 
     print("\n[4. 跟随：apply_system_theme() 不带参数就看系统；系统变了界面跟着变]")

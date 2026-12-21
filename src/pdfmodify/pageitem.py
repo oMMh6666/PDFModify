@@ -267,6 +267,9 @@ class PageItem(QGraphicsObject):
             else:
                 painter.drawText(rect, Qt.AlignCenter, f"{head}\n渲染中…")
 
+        # 填写表单模式下的复选框叠层（V5，只在 form 模式下绘制）
+        self.canvas.paint_form_overlay(painter, self.ref.uid)
+
         # 搜索命中高亮叠在页面内容之上（选中边框之下）
         self.canvas.paint_search_marks(painter, self.ref.uid)
 

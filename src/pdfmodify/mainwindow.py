@@ -1,4 +1,4 @@
-"""主窗口：工具栏 + 搜索条 + 标密条 + 页面画布 + 状态栏。"""
+"""主窗口：工具栏 + 搜索条 + 标密条 + 表单条 + 页面画布 + 状态栏。"""
 
 from __future__ import annotations
 
@@ -68,11 +68,14 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # 顺序：搜索条（Ctrl+F）→ 标密条（Ctrl+B）→ 页面画布，两条都在工具栏正下方
+        # 顺序：搜索条（Ctrl+F）→ 标密条（Ctrl+B）→ 表单条（Ctrl+T）→ 页面画布，都在工具栏正下方
         self.search_bar = self._build_search_bar()
         layout.addWidget(self.search_bar)
         self.redact_bar = self._build_redact_bar()
         layout.addWidget(self.redact_bar)
+        self.form_bar = self._build_form_bar()
+        layout.addWidget(self.form_bar)
+        self._form_total = 0
         layout.addWidget(self.canvas, 1)
         self.setCentralWidget(central)
 
@@ -94,8 +97,8 @@ class MainWindow(QMainWindow):
         self.canvas.currentChanged.connect(lambda _ref: self._refresh_actions())
         self.canvas.statusMessage.connect(self._flash)
         self.canvas.filesDropped.connect(self.open_files)
-        self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
         self.canvas.modeChanged.connect(self._on_mode_changed)
+        self.canvas.formChanged.connect(self._on_form_changed)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
         self.model.structureChanged.connect(self._on_search_structure_changed)
@@ -105,6 +108,7 @@ class MainWindow(QMainWindow):
 
         self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
+        self.form_bar.setVisible(False)
         self.canvas.apply_theme(self.theme_name)
         self._refresh_actions()
         self._update_status()
@@ -221,6 +225,43 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_leave_redact)
         return bar
 
+    def _build_form_bar(self) -> QFrame:
+        """工具栏正下方的填写表单条（V5，Ctrl+T）。开着时页面上的字段变成可输入状态。"""
+        bar = QFrame(self)
+        bar.setObjectName("formBar")
+        bar.setFixedHeight(46)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(12)
+
+        tag = QLabel("填写表单")
+        tag.setStyleSheet("font-weight:600; color:#4D9BFF;")
+        layout.addWidget(tag)
+
+        self.form_label = QLabel("可填 0 项")
+        layout.addWidget(self.form_label)
+
+        hint = QLabel("直接点字段输入 · Enter/Tab 跳到下一项 · 点复选框勾选 · Esc 退出")
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+        layout.addStretch(1)
+
+        self.btn_form_reset = QPushButton("还原修改")
+        self.btn_form_reset.setToolTip("放弃还没应用的输入，恢复成 PDF 里的原值")
+        self.btn_form_reset.clicked.connect(self._reset_form_edits)
+        layout.addWidget(self.btn_form_reset)
+
+        self.btn_form_apply = QPushButton("应用填写")
+        self.btn_form_apply.setObjectName("primary")
+        self.btn_form_apply.setToolTip("把填好的内容写进 PDF（用嵌入的中文字体生成外观，各阅读器都能正常显示）；之后可用 Ctrl+Z 撤销")
+        self.btn_form_apply.clicked.connect(self._apply_form)
+        layout.addWidget(self.btn_form_apply)
+
+        self.btn_form_leave = QPushButton("退出填写")
+        self.btn_form_leave.clicked.connect(lambda: self._set_form_mode(False))
+        layout.addWidget(self.btn_form_leave)
+        return bar
+
     def _build_actions(self) -> None:
         self.act_open = QAction("打开", self)
         self.act_open.setShortcut(QKeySequence.Open)
@@ -281,10 +322,15 @@ class MainWindow(QMainWindow):
         self.act_select_all.setShortcut(QKeySequence.SelectAll)
         self.act_select_all.triggered.connect(self.canvas.select_all)
 
+        self.act_form = QAction("填写表单", self)
+        self.act_form.setCheckable(True)
+        self.act_form.setShortcut("Ctrl+T")
+        self.act_form.toggled.connect(self._set_form_mode)
+
         self.act_redact = QAction("标记密文(涂黑)", self)
         self.act_redact.setCheckable(True)
         self.act_redact.setShortcut("Ctrl+B")
-        self.act_redact.setToolTip("标记密文(涂黑)（Ctrl+B）：框选后彻底抹除内容")
+        self.act_redact.setToolTip("标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）：框选后彻底抹除内容")
         self.act_redact.toggled.connect(self._set_redact_mode)
 
         self.act_find = QAction("查找", self)
@@ -325,7 +371,7 @@ class MainWindow(QMainWindow):
         self.addActions([self.act_open, self.act_save, self.act_print, self.act_extract, self.act_nup,
                          self.act_close_doc,
                          self.act_rot_left, self.act_rot_right, self.act_delete,
-                         self.act_undo, self.act_redo, self.act_redact, self.act_find,
+                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_find,
                          self.act_close_search, self.act_refresh])
 
         for act, name in ((self.act_open, "open"), (self.act_save, "save"),
@@ -333,7 +379,8 @@ class MainWindow(QMainWindow):
                           (self.act_rot_left, "rotate_left"), (self.act_rot_right, "rotate_right"),
                           (self.act_delete, "delete"), (self.act_nup, "nup"),
                           (self.act_split, "split"),
-                          (self.act_extract, "extract"), (self.act_redact, "redact"),
+                          (self.act_extract, "extract"), (self.act_form, "form"),
+                          (self.act_redact, "redact"),
                           (self.act_find, "find"),
                           (self.act_undo, "undo"), (self.act_redo, "redo"),
                           (self.act_zoom_in, "zoom_in"), (self.act_zoom_out, "zoom_out"),
@@ -354,7 +401,8 @@ class MainWindow(QMainWindow):
             self.act_nup: "拼版：多页合并到一张纸（Ctrl+M）",
             self.act_split: "拆分页面：把一页按行列切成多张（Ctrl+Shift+M）——拼版的反向，可设重合度",
             self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
-            self.act_redact: "标记密文(涂黑)（Ctrl+B，或双击页面）",
+            self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF",
+            self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
             self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
             self.act_undo: "撤销（Ctrl+Z）",
             self.act_redo: "重做（Ctrl+Y）",
@@ -373,6 +421,11 @@ class MainWindow(QMainWindow):
             act.setIcon(make_icon(name, self.theme_name))
 
     def _build_toolbar(self) -> None:
+        # 工具栏按钮文字比菜单短一点（QAction.iconText 只影响按钮，菜单仍是全名）：
+        # 新增「填写表单」后 1360 宽窗口下也能全部带文字显示，不至于整条收成纯图标
+        for act, short in ((self.act_save, "保存"), (self.act_extract, "提取"),
+                           (self.act_split, "拆分"), (self.act_redact, "标记密文")):
+            act.setIconText(short)
         bar = QToolBar("主工具栏", self)
         self.toolbar = bar
         bar.setMovable(False)
@@ -392,6 +445,7 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_extract)
         bar.addAction(self.act_nup)
         bar.addAction(self.act_split)
+        bar.addAction(self.act_form)
         bar.addAction(self.act_redact)
         bar.addSeparator()
         bar.addAction(self.act_rot_left)
@@ -462,6 +516,10 @@ class MainWindow(QMainWindow):
         file_menu.addAction(QAction("退出", self, triggered=self.close))
 
         edit_menu = menubar.addMenu("编辑")
+        # 填写表单 / 标记密文只从工具栏或菜单（以及它们的快捷键）进入
+        edit_menu.addAction(self.act_form)
+        edit_menu.addAction(self.act_redact)
+        edit_menu.addSeparator()
         edit_menu.addAction(self.act_find)
         edit_menu.addSeparator()
         edit_menu.addAction(self.act_undo)
@@ -498,17 +556,32 @@ class MainWindow(QMainWindow):
     def _refresh_actions(self) -> None:
         has_pages = bool(self.model.pages)
         has_sel = bool(self.canvas.selection)
-        redact = self.canvas.mode == "redact"
+        mode = self.canvas.mode
+        redact = mode == "redact"
+        form = mode == "form"
+        has_form = has_pages and self.model.has_fillable_fields()
         self.act_save.setEnabled(has_pages)
         self.act_print.setEnabled(has_pages)
         self.act_close_doc.setEnabled(has_pages)
-        self.act_rot_left.setEnabled(has_sel)
-        self.act_rot_right.setEnabled(has_sel)
-        self.act_delete.setEnabled(has_sel and not redact)
-        self.act_extract.setEnabled(has_sel)
-        self.act_nup.setEnabled(has_pages)
-        self.act_split.setEnabled(has_pages)
+        self.act_rot_left.setEnabled(has_sel and not form)
+        self.act_rot_right.setEnabled(has_sel and not form)
+        self.act_delete.setEnabled(has_sel and not redact and not form)
+        self.act_extract.setEnabled(has_sel and not form)
+        self.act_nup.setEnabled(has_pages and not form)
+        self.act_split.setEnabled(has_pages and not form)
+        self.act_form.setEnabled(has_form)
         self.act_redact.setEnabled(has_pages)
+        # 不在填写模式时：表单条虽然隐藏，计数也要跟当前文档同步（进入时不会先闪一下旧数字）
+        if not form:
+            total = 0
+            if has_form:
+                for ref in self.model.pages:
+                    total += sum(1 for f in self.model.form_fields(ref)
+                                 if f.editable and f.kind in ("text", "checkbox"))
+            self._form_total = total
+            self.form_label.setText(f"可填 {total} 项 · 已改 0 项" if total else "可填 0 项")
+            self.btn_form_apply.setEnabled(False)
+            self.btn_form_reset.setEnabled(False)
         self.act_undo.setEnabled(self.model.can_undo())
         self.act_redo.setEnabled(self.model.can_redo())
         self.act_zoom_in.setEnabled(has_pages)
@@ -521,7 +594,14 @@ class MainWindow(QMainWindow):
             self.act_redact.blockSignals(True)
             self.act_redact.setChecked(redact)
             self.act_redact.blockSignals(False)
+        if self.act_form.isChecked() != form:
+            self.act_form.blockSignals(True)
+            self.act_form.setChecked(form)
+            self.act_form.blockSignals(False)
         self.redact_bar.setVisible(redact)
+        if self.form_bar.isVisible() != form:
+            self.form_bar.setVisible(form)
+            self._activate_central_layout()
         self._update_status()
 
     def is_dirty(self) -> bool:
@@ -574,12 +654,18 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(6000, lambda: self.lbl_hint.setText(
             "" if self.model.pages else "拖动 PDF 到这里，或按 Ctrl+O 打开"))
 
-    def _on_page_double_clicked(self, uid: str) -> None:
-        self._set_redact_mode(True)
-
     def _on_mode_changed(self, mode: str) -> None:
-        """画布自己切模式（Esc / 双击）时，同步工具栏与标密条。"""
+        """画布自己切模式（Esc 等）时，同步工具栏、标密条与表单条。"""
         self._refresh_actions()
+
+    def _on_form_changed(self, count: int) -> None:
+        """画布里的填写改动数变了（输入、勾选、还原）：刷新表单条上的计数与按钮。"""
+        if self.canvas.mode == "form":
+            texts, checks = self.canvas.form_field_counts()
+            self._form_total = texts + checks
+            self.form_label.setText(f"可填 {self._form_total} 项 · 已改 {count} 项")
+        self.btn_form_apply.setEnabled(count > 0)
+        self.btn_form_reset.setEnabled(count > 0)
 
     # ------------------------------------------------------------------ #
     # 搜索（Ctrl+F）
@@ -917,6 +1003,9 @@ class MainWindow(QMainWindow):
     def rotate(self, delta: int) -> None:
         if not self.canvas.selection:
             return
+        if self.canvas.mode == "form":
+            self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再旋转")
+            return
         uids = list(self.canvas.selection)
         self.canvas.rotate_marks(uids, delta)   # 没应用的标密框跟着页面一起转
         with self.model.edit("旋转页面"):
@@ -926,7 +1015,7 @@ class MainWindow(QMainWindow):
         self._flash("已旋转 90°" if delta else "")
 
     def delete_pages(self) -> None:
-        if not self.canvas.selection or self.canvas.mode == "redact":
+        if not self.canvas.selection or self.canvas.mode in ("redact", "form"):
             return
         count = len(self.canvas.selection)
         with self.model.edit("删除页面"):
@@ -935,6 +1024,13 @@ class MainWindow(QMainWindow):
         self._flash(f"已删除 {count} 页（Ctrl+Z 可撤销）")
 
     def undo(self) -> None:
+        if self.canvas.mode == "form":
+            pending = self.canvas.form_pending_count()
+            self.canvas.set_mode("browse")      # 先退出填写；有没应用的输入就只丢弃、不再往下撤
+            self._refresh_actions()
+            if pending:
+                self._flash("已退出填写模式（未应用的修改已丢弃）")
+                return
         if not self.model.can_undo():       # 已经在撤销根（刚打开文档时的状态）：什么都不动
             self._flash("没有可撤销的操作")
             return
@@ -944,6 +1040,13 @@ class MainWindow(QMainWindow):
         self._flash(f"已撤销：{label}" if label else "没有可撤销的操作")
 
     def redo(self) -> None:
+        if self.canvas.mode == "form":
+            pending = self.canvas.form_pending_count()
+            self.canvas.set_mode("browse")
+            self._refresh_actions()
+            if pending:
+                self._flash("已退出填写模式（未应用的修改已丢弃）")
+                return
         if not self.model.can_redo():
             self._flash("没有可重做的操作")
             return
@@ -993,10 +1096,65 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
 
     # ------------------------------------------------------------------ #
+    # 填写表单（V5）
+    # ------------------------------------------------------------------ #
+    def _set_form_mode(self, enabled: bool) -> None:
+        if enabled:
+            if not self.model.pages:
+                self._refresh_actions()
+                return
+            if not self.model.has_fillable_fields():
+                self._refresh_actions()
+                self._flash("当前文档没有可填写的表单字段（文本域 / 复选框）")
+                return
+            ref = self.canvas.current_ref()
+            # 先把表单条显示出来并让布局生效，视口高度才是最终值
+            self.form_bar.setVisible(True)
+            self._activate_central_layout()
+            self.canvas.set_mode("form", ref.uid if ref else None)
+            self._flash("填写表单：直接点字段输入或勾选，填完点「应用填写」写入 PDF")
+        else:
+            if self.canvas.mode == "form":
+                self.canvas.set_mode("browse")
+                self._flash("已退出填写模式（未应用的修改已丢弃）")
+            self.canvas.setFocus()
+        self._refresh_actions()
+        if self.canvas.mode == "form":
+            self._on_form_changed(self.canvas.form_pending_count())
+
+    def _apply_form(self) -> bool:
+        """「应用填写」按钮：把界面上改过的字段写进 PDF，成功后自动退出填写模式。"""
+        if self.canvas.mode != "form":
+            return False
+        if self.canvas.form_pending_count() == 0:
+            self._flash("没有需要写入的填写内容")
+            return False
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ok, message = self.canvas.apply_form()
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("应用填写失败", exc)
+            return False
+        QApplication.restoreOverrideCursor()
+        self._flash(message)
+        self._refresh_actions()
+        return ok
+
+    def _reset_form_edits(self) -> None:
+        if self.canvas.mode != "form":
+            return
+        self.canvas.reset_form_edits()
+        self._flash("已还原为 PDF 原值")
+
+    # ------------------------------------------------------------------ #
     # 拼版 / 提取 / 保存
     # ------------------------------------------------------------------ #
     def nup(self) -> None:
         if not self.model.pages:
+            return
+        if self.canvas.mode == "form":
+            self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再拼版")
             return
         self._templates = templates.load_templates()
         selected = len(self.canvas.selection)
@@ -1060,6 +1218,9 @@ class MainWindow(QMainWindow):
     def split_pages(self) -> None:
         """拆分页面（拼版的反向）：把一页按模板的行列切成多张，可选重合度。"""
         if not self.model.pages:
+            return
+        if self.canvas.mode == "form":
+            self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再拆分")
             return
         split_tpls = templates.load_split_templates()
         selected_refs = self.canvas.selected_refs()
@@ -1154,6 +1315,9 @@ class MainWindow(QMainWindow):
 
     def print_pages(self) -> None:
         """打印：有选中页打选中，否则打全部；每页按页面比例居中适配纸张。"""
+        if self.canvas.mode == "form":
+            self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再打印")
+            return
         refs = self.canvas.selected_refs() or list(self.model.pages)
         if not refs:
             return
@@ -1218,6 +1382,9 @@ class MainWindow(QMainWindow):
         return total, failures
 
     def extract_selected(self) -> None:
+        if self.canvas.mode == "form":
+            self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再提取")
+            return
         refs = self.canvas.selected_refs()
         if not refs:
             self._flash("先选中要提取的页面")
@@ -1250,6 +1417,14 @@ class MainWindow(QMainWindow):
     def save_as(self) -> None:
         if not self.model.pages:
             return
+        # 正在填写表单时按 Ctrl+S：先把改过的字段写进 PDF（写不进就中止保存，避免静默丢内容）
+        if self.canvas.mode == "form":
+            if self.canvas.form_pending_count() > 0:
+                if not self._apply_form():
+                    return
+            else:
+                self.canvas.set_mode("browse")
+                self._refresh_actions()
         start = self.settings.get("last_dir") or ""
         if self._saved_path:
             default = self._saved_path
@@ -1323,11 +1498,11 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self, f"关于 {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br>"
-            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、拼版、拆分页面、打印、加密。<br><br>"
+            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+滚轮 缩放 · "
-            "Ctrl+B 标记密文 · Ctrl+F 查找/搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
+            "Ctrl+B 标记密文 · Ctrl+T 填写表单 · Ctrl+F 查找/搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
             "Del 删除页 · Ctrl+Z 撤销")
 
     def _show_error(self, title: str, exc: Exception) -> None:

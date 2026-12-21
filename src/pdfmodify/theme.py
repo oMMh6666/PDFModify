@@ -210,6 +210,10 @@ def stylesheet(theme: str) -> str:
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
     }}
+    QFrame#formBar {{
+        background: {c['panel_alt']};
+        border-bottom: 1px solid {c['border']};
+    }}
     QFrame#searchBar {{
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
