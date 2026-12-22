@@ -180,9 +180,11 @@ def main() -> int:
         if win.act_assoc in m.actions():
             file_menu_obj = m
             break
-    check("act_assoc 挂在「文件」菜单里（拆分页面之后）",
+    check("act_assoc 挂在「文件」菜单里，且提取/拼版/拆分页面已移出文件菜单",
           file_menu_obj is not None and file_menu_obj.title() == "文件"
-          and file_menu_obj.actions().index(win.act_assoc) > file_menu_obj.actions().index(win.act_split),
+          and win.act_assoc in file_menu_obj.actions()
+          and all(a not in file_menu_obj.actions()
+                  for a in (win.act_extract, win.act_nup, win.act_split)),
           file_menu_obj.title() if file_menu_obj else "未找到菜单")
     check("初始菜单文字显示未关联", "未关联" in win.act_assoc.text(), win.act_assoc.text())
     check("act_assoc 可用", win.act_assoc.isEnabled())

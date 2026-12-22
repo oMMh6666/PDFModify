@@ -646,8 +646,7 @@ class MainWindow(QMainWindow):
 
         self.act_annot = QAction("标注", self)
         self.act_annot.setCheckable(True)
-        self.act_annot.setShortcut("Ctrl+Shift+A")
-        self.act_annot.setToolTip("标注（Ctrl+Shift+A，工具栏或 编辑 菜单进入）：矩形/椭圆/箭头/文本浮在页面之上，不改原 PDF 内容")
+        self.act_annot.setToolTip("标注（工具栏或 编辑 菜单进入）：矩形/椭圆/箭头/文本浮在页面之上，不改原 PDF 内容")
         self.act_annot.toggled.connect(self._set_annot_mode)
 
         self.act_find = QAction("查找", self)
@@ -720,7 +719,7 @@ class MainWindow(QMainWindow):
             self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
             self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
-            self.act_annot: "标注（Ctrl+Shift+A）：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
+            self.act_annot: "标注：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
             self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
             self.act_undo: "撤销（Ctrl+Z）",
             self.act_redo: "重做（Ctrl+Y）",
@@ -843,10 +842,6 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.act_print)
         file_menu.addSeparator()
         file_menu.addAction(self.act_close_doc)
-        file_menu.addSeparator()
-        file_menu.addAction(self.act_extract)
-        file_menu.addAction(self.act_nup)
-        file_menu.addAction(self.act_split)
         file_menu.addSeparator()
         file_menu.addAction(self.act_assoc)
         file_menu.aboutToShow.connect(self._refresh_assoc_action)

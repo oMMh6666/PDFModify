@@ -91,7 +91,7 @@ def main() -> int:
     win.grab().save(os.path.join(SHOTS, "V3_split_result.png"))
     print("拆分结果截图 -> V3_split_result.png")
 
-    # ---- 3. 文件菜单（含拆分 / 关联 PDF 打开） ----
+    # ---- 3. 文件菜单（提取/拼版/拆分已移出，保留关联 PDF 打开） ----
     file_menu = None
     for m in win.findChildren(QMenu):
         if m.title() == "文件":
@@ -105,7 +105,9 @@ def main() -> int:
         file_menu.grab().save(os.path.join(SHOTS, "V3_file_menu.png"))
         print("文件菜单截图 -> V3_file_menu.png")
         print("菜单项：", [a.text() for a in file_menu.actions() if a.text()])
-        check("文件菜单里有「拆分页面」", any(a.text() == "拆分页面" for a in file_menu.actions()))
+        check("文件菜单里不再有「拆分页面」「提取选中页」「拼版」",
+              all(a.text() not in ("提取选中页", "拼版", "拆分页面") for a in file_menu.actions()),
+              [a.text() for a in file_menu.actions() if a.text()])
         check("文件菜单里有「关联 PDF 打开」（未关联/已关联）",
               any("关联 PDF 打开" in a.text() or "PDF 已关联" in a.text() for a in file_menu.actions()),
               [a.text() for a in file_menu.actions() if "关联" in a.text()])
