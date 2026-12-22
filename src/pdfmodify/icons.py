@@ -160,6 +160,18 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.setBrush(QBrush(color))
         painter.drawRect(QRectF(18, 24, 28, 14))
 
+    elif name == "annot":
+        # 标注：页面外框 + 一支斜放的笔
+        painter.drawRect(QRectF(12, 10, 40, 44))
+        pen = _pen(color, 3.6)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(20, 44), QPointF(23, 34))
+        painter.drawLine(QPointF(23, 34), QPointF(40, 17))
+        painter.drawLine(QPointF(40, 17), QPointF(46, 23))
+        painter.drawLine(QPointF(46, 23), QPointF(29, 40))
+        painter.drawLine(QPointF(29, 40), QPointF(20, 44))
+
     elif name == "form":
         # 填写表单：一张表单纸 + 勾选框（已打勾）+ 输入框里的光标
         painter.drawRect(QRectF(12, 9, 40, 46))

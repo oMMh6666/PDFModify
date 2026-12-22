@@ -483,8 +483,8 @@ def ui_tests() -> None:
     tbtns = [tbar.widgetForAction(a) for a in tbar.actions() if not a.isSeparator()]
     tbtns = [b for b in tbtns if b is not None]
     want_labels = ("打开", "保存", "打印", "查找", "删页", "提取", "拼版", "拆页", "填表",
-                   "涂黑", "左转", "右转", "缩小", "放大", "适合")
-    check("工具栏 15 个按钮均为图标上方 + 文字在下方，短文字齐全且顺序正确",
+                   "涂黑", "标注", "左转", "右转", "缩小", "放大", "适合")
+    check("工具栏 16 个按钮均为图标上方 + 文字在下方，短文字齐全且顺序正确",
           tuple(b.text() for b in tbtns) == want_labels
           and all(b.toolButtonStyle() == Qt.ToolButtonTextUnderIcon for b in tbtns)
           and tbar.toolButtonStyle() == Qt.ToolButtonTextUnderIcon,
@@ -500,9 +500,9 @@ def ui_tests() -> None:
     if tcur:
         tgroups.append(tuple(tcur))
     want_groups = (("打开", "保存", "打印"), ("查找",),
-                   ("删页", "提取", "拼版", "拆页", "填表", "涂黑"),
+                   ("删页", "提取", "拼版", "拆页", "填表", "涂黑", "标注"),
                    ("左转", "右转"), ("缩小", "放大", "适合"))
-    check("工具栏分组：查找单独一栏；删页在提取前，与提取/拼版/拆页/填表/涂黑同一栏",
+    check("工具栏分组：查找单独一栏；删页在提取前，标注在涂黑后同一栏",
           tuple(tgroups) == want_groups, f"groups={tgroups}")
     check("工具栏短文字不改菜单里的完整名称",
           win.act_save.text() == "保存/导出" and win.act_split.text() == "拆分页面"
@@ -515,8 +515,9 @@ def ui_tests() -> None:
         if any("标记密文" in t for t in texts):
             edit_texts = texts
             break
-    check("编辑菜单含 填写表单 / 标记密文(涂黑)",
-          "填写表单" in edit_texts and "标记密文(涂黑)" in edit_texts, str(edit_texts))
+    check("编辑菜单含 填写表单 / 标记密文(涂黑) / 标注",
+          "填写表单" in edit_texts and "标记密文(涂黑)" in edit_texts and "标注" in edit_texts,
+          str(edit_texts))
     check("「标记密文」提示/状态栏文案不再提双击",
           "双击" not in (win.act_redact.toolTip() or "") and "双击" not in (win.act_redact.statusTip() or ""),
           win.act_redact.toolTip())

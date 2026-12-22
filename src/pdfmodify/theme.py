@@ -114,8 +114,16 @@ def stylesheet(theme: str) -> str:
     }}
     /* 工具栏：图标在上、短文字在下，按钮收窄；各 DPI 缩放下 100%~200% 都能一行排下 */
     QToolBar QToolButton {{
-        padding: 2px 1px;
+        padding: 2px 0px;
         font-size: 12px;
+        min-width: 48px;
+        max-width: 52px;
+    }}
+    /* 极窄屏幕（可用宽度放不下全部文字）退回纯图标时，按钮跟着收窄，避免挤进 » 溢出菜单 */
+    QToolBar[compact="true"] QToolButton {{
+        padding: 2px 2px;
+        min-width: 26px;
+        max-width: 34px;
     }}
     QToolButton:hover, QPushButton:hover {{
         background: {c['panel']};
@@ -208,6 +216,10 @@ def stylesheet(theme: str) -> str:
     QMenu::item {{ padding: 6px 24px 6px 20px; border-radius: 4px; }}
     QMenu::item:selected {{ background: {c['accent']}; color: #FFFFFF; }}
     QFrame#redactBar {{
+        background: {c['panel_alt']};
+        border-bottom: 1px solid {c['border']};
+    }}
+    QFrame#annotBar {{
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
     }}

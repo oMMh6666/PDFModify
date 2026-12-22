@@ -8,6 +8,21 @@ from typing import Any
 
 from . import paths
 
+# 标注（V5.2）：形状 / 常用色 / 粗细。默认红色、线宽 3pt；选项存进 settings.json。
+ANNOT_SHAPES: tuple[tuple[str, str], ...] = (
+    ("rect", "矩形"), ("ellipse", "椭圆"), ("arrow", "箭头"), ("text", "文本"),
+)
+ANNOT_COLORS: tuple[tuple[str, str], ...] = (
+    ("红", "#E53935"), ("橙", "#FB8C00"), ("黄", "#FDD835"), ("绿", "#43A047"),
+    ("青", "#00ACC1"), ("蓝", "#1E88E5"), ("紫", "#8E24AA"), ("品红", "#D81B60"),
+    ("黑", "#111111"), ("灰", "#757575"),
+)
+ANNOT_DEFAULT_SHAPE = "rect"
+ANNOT_DEFAULT_COLOR = "#E53935"
+ANNOT_DEFAULT_WIDTH = 3.0
+ANNOT_WIDTH_MIN = 0.5
+ANNOT_WIDTH_MAX = 20.0
+
 DEFAULTS: dict[str, Any] = {
     # 深浅色不在这里：自动跟随系统（见 theme.system_theme），没有选项可配
     # 普通滚轮是否缩放（默认只滚屏，缩放用 Ctrl+滚轮 / 工具栏）
@@ -26,6 +41,10 @@ DEFAULTS: dict[str, Any] = {
     "window_rect": None,
     # 关闭时是不是最大化状态
     "window_maximized": False,
+    # 标注（V5.2）上次选择的形状 / 颜色 / 粗细
+    "annot_shape": ANNOT_DEFAULT_SHAPE,
+    "annot_color": ANNOT_DEFAULT_COLOR,
+    "annot_width": ANNOT_DEFAULT_WIDTH,
 }
 
 

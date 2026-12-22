@@ -6,11 +6,12 @@ import os
 import traceback
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import (QAction, QKeySequence, QPainter, QPixmap, QTransform)
+from PySide6.QtGui import (QAction, QColor, QKeySequence, QPainter, QPixmap, QTransform)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-                               QToolBar, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QPushButton, QSlider, QToolBar, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
 from .canvas import Canvas
@@ -20,7 +21,8 @@ from .model import Model
 from .paths import native_path
 from .render import pixmap_to_qimage
 from .search import SearchEngine
-from .settings import Settings
+from .settings import (ANNOT_COLORS, ANNOT_DEFAULT_COLOR, ANNOT_DEFAULT_SHAPE,
+                       ANNOT_DEFAULT_WIDTH, ANNOT_SHAPES, ANNOT_WIDTH_MAX, ANNOT_WIDTH_MIN, Settings)
 from .theme import apply_palette, system_theme
 
 
@@ -53,6 +55,20 @@ class MainWindow(QMainWindow):
         self.search_hits: list = []
         self.search_index: int = -1
         self.search_mode: str = ""          # "" 条隐藏 / "text" 可搜索 / "image" 纯图片提示
+        # 标注（V5.2）上次选项：形状 / 颜色 / 粗细（默认红色），非法值回退默认
+        shape_values = {key for key, _label in ANNOT_SHAPES}
+        color_values = {value.upper() for _label, value in ANNOT_COLORS}
+        saved_shape = str(settings.get("annot_shape") or ANNOT_DEFAULT_SHAPE)
+        saved_color = str(settings.get("annot_color") or ANNOT_DEFAULT_COLOR).upper()
+        self._annot_shape = saved_shape if saved_shape in shape_values else ANNOT_DEFAULT_SHAPE
+        self._annot_color = saved_color if saved_color in color_values else ANNOT_DEFAULT_COLOR
+        try:
+            saved_width = float(settings.get("annot_width"))
+        except (TypeError, ValueError):
+            saved_width = ANNOT_DEFAULT_WIDTH
+        if not (ANNOT_WIDTH_MIN <= saved_width <= ANNOT_WIDTH_MAX):
+            saved_width = ANNOT_DEFAULT_WIDTH
+        self._annot_width = saved_width
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
@@ -62,6 +78,8 @@ class MainWindow(QMainWindow):
 
         self.canvas = Canvas(self.model, self)
         self.canvas.plain_wheel_zoom_enabled = bool(settings.get("plain_wheel_zoom"))
+        self.canvas.set_annotation_style(shape=self._annot_shape, color=self._annot_color,
+                                         width=self._annot_width)
 
         central = QWidget(self)
         layout = QVBoxLayout(central)
@@ -73,6 +91,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.search_bar)
         self.redact_bar = self._build_redact_bar()
         layout.addWidget(self.redact_bar)
+        self.annot_bar = self._build_annot_bar()
+        layout.addWidget(self.annot_bar)
         self.form_bar = self._build_form_bar()
         layout.addWidget(self.form_bar)
         self._form_total = 0
@@ -99,6 +119,7 @@ class MainWindow(QMainWindow):
         self.canvas.filesDropped.connect(self.open_files)
         self.canvas.modeChanged.connect(self._on_mode_changed)
         self.canvas.formChanged.connect(self._on_form_changed)
+        self.canvas.annotationsChanged.connect(self._on_annotations_changed)
         self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
@@ -109,8 +130,10 @@ class MainWindow(QMainWindow):
 
         self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
+        self.annot_bar.setVisible(False)
         self.form_bar.setVisible(False)
         self.canvas.apply_theme(self.theme_name)
+        self._on_annotations_changed(0)
         self._refresh_actions()
         self._update_status()
         QTimer.singleShot(0, lambda: self.canvas.setFocus())
@@ -226,6 +249,142 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_leave_redact)
         return bar
 
+    def _build_annot_bar(self) -> QFrame:
+        """工具栏正下方的标注条（V5.2）：形状 / 颜色 / 粗细 + 清除 / 应用 / 退出。"""
+        bar = QFrame(self)
+        bar.setObjectName("annotBar")
+        bar.setFixedHeight(46)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(4)
+
+        self.annot_label = QLabel("标注 · 已标 0 处")
+        self.annot_label.setStyleSheet("font-weight:600; color:#E53935;")
+        self.annot_label.setToolTip("在页面上拖动绘制标注；点已有标注可拖动，Del 删除，Esc 退出")
+        layout.addWidget(self.annot_label)
+
+        shape_tag = QLabel("形状")
+        shape_tag.setObjectName("hint")
+        layout.addWidget(shape_tag)
+        self.annot_shape_combo = QComboBox()
+        self.annot_shape_combo.setFixedWidth(74)
+        for key, label in ANNOT_SHAPES:
+            self.annot_shape_combo.addItem(label, key)
+        index = self.annot_shape_combo.findData(self._annot_shape)
+        if index >= 0:
+            self.annot_shape_combo.setCurrentIndex(index)
+        self.annot_shape_combo.currentIndexChanged.connect(self._on_annot_shape_changed)
+        layout.addWidget(self.annot_shape_combo)
+
+        color_tag = QLabel("颜色")
+        color_tag.setObjectName("hint")
+        layout.addWidget(color_tag)
+        self._annot_swatches: dict[str, QPushButton] = {}
+        for label, value in ANNOT_COLORS:
+            btn = QPushButton()
+            btn.setToolTip(label)
+            btn.setCheckable(True)
+            btn.setFixedSize(19, 19)
+            btn.clicked.connect(lambda _checked=False, v=value: self._on_annot_color_chosen(v))
+            self._annot_swatches[value.upper()] = btn
+            layout.addWidget(btn)
+        self._refresh_annot_swatches()
+
+        width_tag = QLabel("粗细")
+        width_tag.setObjectName("hint")
+        layout.addWidget(width_tag)
+        self.annot_width_slider = QSlider(Qt.Horizontal)
+        self.annot_width_slider.setRange(int(round(ANNOT_WIDTH_MIN * 10)),
+                                         int(round(ANNOT_WIDTH_MAX * 10)))
+        self.annot_width_slider.setSingleStep(5)
+        self.annot_width_slider.setPageStep(10)
+        self.annot_width_slider.setValue(int(round(self._annot_width * 10)))
+        self.annot_width_slider.setFixedWidth(84)
+        self.annot_width_slider.setToolTip("横向拖动调整标注粗细（0.5–20 pt）")
+        self.annot_width_slider.valueChanged.connect(self._on_annot_width_slider)
+        layout.addWidget(self.annot_width_slider)
+
+        self.annot_width_spin = QDoubleSpinBox()
+        self.annot_width_spin.setRange(ANNOT_WIDTH_MIN, ANNOT_WIDTH_MAX)
+        self.annot_width_spin.setDecimals(1)
+        self.annot_width_spin.setSingleStep(0.5)
+        self.annot_width_spin.setSuffix(" pt")
+        self.annot_width_spin.setValue(self._annot_width)
+        self.annot_width_spin.setFixedWidth(84)
+        self.annot_width_spin.setToolTip("也可以直接输入粗细（0.5–20 pt）；文本时字号 = 粗细 × 4")
+        self.annot_width_spin.valueChanged.connect(self._on_annot_width_spin)
+        layout.addWidget(self.annot_width_spin)
+
+        layout.addStretch(1)
+        self.btn_clear_annotations = QPushButton("清除标注")
+        self.btn_clear_annotations.setStyleSheet("padding: 4px 8px;")
+        self.btn_clear_annotations.clicked.connect(self._clear_annotations)
+        layout.addWidget(self.btn_clear_annotations)
+
+        self.btn_annot_apply = QPushButton("应用标注")
+        self.btn_annot_apply.setObjectName("primary")
+        self.btn_annot_apply.setStyleSheet("padding: 4px 10px;")
+        self.btn_annot_apply.setToolTip("把标注叠加到 PDF 页面上方（只加一层标注，不改原 PDF 内容）；之后可用 Ctrl+Z 撤销")
+        self.btn_annot_apply.clicked.connect(self._apply_annotations)
+        layout.addWidget(self.btn_annot_apply)
+
+        self.btn_leave_annot = QPushButton("退出标注")
+        self.btn_leave_annot.setStyleSheet("padding: 4px 8px;")
+        self.btn_leave_annot.clicked.connect(lambda: self._set_annot_mode(False))
+        layout.addWidget(self.btn_leave_annot)
+        return bar
+
+    def _refresh_annot_swatches(self) -> None:
+        for value, btn in self._annot_swatches.items():
+            checked = value == self._annot_color.upper()
+            btn.setChecked(checked)
+            border = "2px solid #2F7BF6" if checked else "1px solid #6B7280"
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {value}; border: {border};"
+                f" border-radius: 4px; padding: 0px; min-width: 15px; max-width: 15px;"
+                f" min-height: 15px; max-height: 15px; }}"
+                f"QPushButton:hover {{ border: 2px solid #2F7BF6; }}")
+
+    def _persist_annot_options(self) -> None:
+        self.settings.set("annot_shape", self._annot_shape)
+        self.settings.set("annot_color", self._annot_color)
+        self.settings.set("annot_width", float(self._annot_width))
+        self.settings.save()
+
+    def _on_annot_shape_changed(self, index: int) -> None:
+        shape = self.annot_shape_combo.itemData(index)
+        if shape not in {key for key, _label in ANNOT_SHAPES}:
+            return
+        self._annot_shape = shape
+        self.canvas.set_annotation_style(shape=shape)
+        self._persist_annot_options()
+
+    def _on_annot_color_chosen(self, color: str) -> None:
+        self._annot_color = str(color).upper()
+        self.canvas.set_annotation_style(color=self._annot_color)
+        self._refresh_annot_swatches()
+        self._persist_annot_options()
+
+    def _on_annot_width_slider(self, value: int) -> None:
+        self._set_annot_width_ui(value / 10.0)
+
+    def _on_annot_width_spin(self, value: float) -> None:
+        self._set_annot_width_ui(float(value))
+
+    def _set_annot_width_ui(self, value: float) -> None:
+        value = max(ANNOT_WIDTH_MIN, min(ANNOT_WIDTH_MAX, round(float(value), 1)))
+        self._annot_width = value
+        if self.annot_width_slider.value() != int(round(value * 10)):
+            self.annot_width_slider.blockSignals(True)
+            self.annot_width_slider.setValue(int(round(value * 10)))
+            self.annot_width_slider.blockSignals(False)
+        if abs(self.annot_width_spin.value() - value) > 0.001:
+            self.annot_width_spin.blockSignals(True)
+            self.annot_width_spin.setValue(value)
+            self.annot_width_spin.blockSignals(False)
+        self.canvas.set_annotation_style(width=value)
+        self._persist_annot_options()
+
     def _build_form_bar(self) -> QFrame:
         """工具栏正下方的填写表单条（V5，Ctrl+T）。开着时页面上的字段变成可输入状态。"""
         bar = QFrame(self)
@@ -334,6 +493,12 @@ class MainWindow(QMainWindow):
         self.act_redact.setToolTip("标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）：框选后彻底抹除内容")
         self.act_redact.toggled.connect(self._set_redact_mode)
 
+        self.act_annot = QAction("标注", self)
+        self.act_annot.setCheckable(True)
+        self.act_annot.setShortcut("Ctrl+Shift+A")
+        self.act_annot.setToolTip("标注（Ctrl+Shift+A，工具栏或 编辑 菜单进入）：矩形/椭圆/箭头/文本浮在页面之上，不改原 PDF 内容")
+        self.act_annot.toggled.connect(self._set_annot_mode)
+
         self.act_find = QAction("查找", self)
         self.act_find.setShortcut(QKeySequence.Find)
         self.act_find.triggered.connect(self.open_search)
@@ -372,7 +537,7 @@ class MainWindow(QMainWindow):
         self.addActions([self.act_open, self.act_save, self.act_print, self.act_extract, self.act_nup,
                          self.act_close_doc,
                          self.act_rot_left, self.act_rot_right, self.act_delete,
-                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_find,
+                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_annot, self.act_find,
                          self.act_close_search, self.act_refresh])
 
         for act, name in ((self.act_open, "open"), (self.act_save, "save"),
@@ -381,7 +546,7 @@ class MainWindow(QMainWindow):
                           (self.act_delete, "delete"), (self.act_nup, "nup"),
                           (self.act_split, "split"),
                           (self.act_extract, "extract"), (self.act_form, "form"),
-                          (self.act_redact, "redact"),
+                          (self.act_redact, "redact"), (self.act_annot, "annot"),
                           (self.act_find, "find"),
                           (self.act_undo, "undo"), (self.act_redo, "redo"),
                           (self.act_zoom_in, "zoom_in"), (self.act_zoom_out, "zoom_out"),
@@ -404,6 +569,7 @@ class MainWindow(QMainWindow):
             self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
             self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
+            self.act_annot: "标注（Ctrl+Shift+A）：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
             self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
             self.act_undo: "撤销（Ctrl+Z）",
             self.act_redo: "重做（Ctrl+Y）",
@@ -426,7 +592,7 @@ class MainWindow(QMainWindow):
         ("act_open", "打开"), ("act_save", "保存"), ("act_print", "打印"),
         ("act_find", "查找"), ("act_delete", "删页"), ("act_extract", "提取"),
         ("act_nup", "拼版"), ("act_split", "拆页"), ("act_form", "填表"),
-        ("act_redact", "涂黑"), ("act_rot_left", "左转"), ("act_rot_right", "右转"),
+        ("act_redact", "涂黑"), ("act_annot", "标注"), ("act_rot_left", "左转"), ("act_rot_right", "右转"),
         ("act_zoom_out", "缩小"), ("act_zoom_in", "放大"), ("act_fit_page", "适合"),
     )
 
@@ -459,6 +625,7 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_split)
         bar.addAction(self.act_form)
         bar.addAction(self.act_redact)
+        bar.addAction(self.act_annot)
         bar.addSeparator()
         bar.addAction(self.act_rot_left)
         bar.addAction(self.act_rot_right)
@@ -492,10 +659,27 @@ class MainWindow(QMainWindow):
         self._toolbar_busy = True
         try:
             # 先按完整“图标+下方文字”模式量一次需要多宽
+            bar.setMinimumWidth(0)
             bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            compact = bar.sizeHint().width() > width
+            full_w = bar.sizeHint().width()
+            screen = self.screen()
+            avail_w = screen.availableGeometry().width() if screen is not None else 0
+            # 屏幕放得下完整文字工具栏时，把工具栏最小宽度锁成完整宽度：
+            # 窗口再缩也不会把按钮压成纯图标或挤进 »（窗口最小宽度随之被托住）。
+            keep_full = avail_w <= 0 or avail_w >= full_w
+            if keep_full:
+                bar.setMinimumWidth(full_w)
+                compact = False
+            else:
+                compact = full_w > width
             if compact:
                 bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            bar.setProperty("compact", compact)
+            bar.style().unpolish(bar)
+            bar.style().polish(bar)
+            for btn in bar.findChildren(QToolButton):
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
             self._toolbar_compact = compact
         finally:
             self._toolbar_busy = False
@@ -522,6 +706,7 @@ class MainWindow(QMainWindow):
         # 填写表单 / 标记密文只从工具栏或菜单（以及它们的快捷键）进入
         edit_menu.addAction(self.act_form)
         edit_menu.addAction(self.act_redact)
+        edit_menu.addAction(self.act_annot)
         edit_menu.addSeparator()
         edit_menu.addAction(self.act_find)
         edit_menu.addSeparator()
@@ -561,6 +746,7 @@ class MainWindow(QMainWindow):
         has_sel = bool(self.canvas.selection)
         mode = self.canvas.mode
         redact = mode == "redact"
+        annot = mode == "annot"
         form = mode == "form"
         has_form = has_pages and self.model.has_fillable_fields()
         self.act_save.setEnabled(has_pages)
@@ -568,12 +754,14 @@ class MainWindow(QMainWindow):
         self.act_close_doc.setEnabled(has_pages)
         self.act_rot_left.setEnabled(has_sel and not form)
         self.act_rot_right.setEnabled(has_sel and not form)
-        self.act_delete.setEnabled(has_sel and not redact and not form)
+        self.act_delete.setEnabled(has_sel and not redact and not form and not annot)
         self.act_extract.setEnabled(has_sel and not form)
         self.act_nup.setEnabled(has_pages and not form)
         self.act_split.setEnabled(has_pages and not form)
         self.act_form.setEnabled(has_form)
         self.act_redact.setEnabled(has_pages)
+        self.act_annot.setEnabled(has_pages)
+        self._on_annotations_changed(self.canvas.annotation_count())
         # 不在填写模式时：表单条虽然隐藏，计数也要跟当前文档同步（进入时不会先闪一下旧数字）
         if not form:
             total = 0
@@ -601,7 +789,14 @@ class MainWindow(QMainWindow):
             self.act_form.blockSignals(True)
             self.act_form.setChecked(form)
             self.act_form.blockSignals(False)
+        if self.act_annot.isChecked() != annot:
+            self.act_annot.blockSignals(True)
+            self.act_annot.setChecked(annot)
+            self.act_annot.blockSignals(False)
         self.redact_bar.setVisible(redact)
+        if self.annot_bar.isVisible() != annot:
+            self.annot_bar.setVisible(annot)
+            self._activate_central_layout()
         if self.form_bar.isVisible() != form:
             self.form_bar.setVisible(form)
             self._activate_central_layout()
@@ -609,7 +804,7 @@ class MainWindow(QMainWindow):
 
     def is_dirty(self) -> bool:
         """有没有"还没导出就会丢"的改动。刚导入文件本身不算改。"""
-        return self._edit_count > self._baseline
+        return self._edit_count > self._baseline or self.canvas.annotation_count() > 0
 
     def _on_edit(self) -> None:
         self._edit_count += 1
@@ -651,6 +846,15 @@ class MainWindow(QMainWindow):
         self.mark_label.setText(f"已标 {count} 处")
         self.btn_apply.setEnabled(count > 0)
         self.btn_clear_marks.setEnabled(count > 0)
+
+    def _on_annotations_changed(self, count: int) -> None:
+        if hasattr(self, "annot_label"):
+            self.annot_label.setText(f"标注 · 已标 {count} 处")
+        if hasattr(self, "btn_annot_apply"):
+            self.btn_annot_apply.setEnabled(count > 0)
+            self.btn_clear_annotations.setEnabled(count > 0)
+        if hasattr(self, "lbl_stats"):
+            self._update_status()
 
     def _flash(self, message: str) -> None:
         self.lbl_hint.setText(message)
@@ -906,6 +1110,7 @@ class MainWindow(QMainWindow):
                 return False
 
         self.canvas.clear_selection()
+        self.canvas.clear_annotations()
         self.canvas.marks.clear()
         if self.search_bar.isVisible():
             self.close_search()
@@ -1011,6 +1216,7 @@ class MainWindow(QMainWindow):
             return
         uids = list(self.canvas.selection)
         self.canvas.rotate_marks(uids, delta)   # 没应用的标密框跟着页面一起转
+        self.canvas.rotate_annotations(uids, delta)   # 没应用的标注也跟着页面转
         with self.model.edit("旋转页面"):
             self.model.rotate_refs(uids, delta)
         for uid in uids:                        # 转完别让页面被挤出视口
@@ -1018,15 +1224,21 @@ class MainWindow(QMainWindow):
         self._flash("已旋转 90°" if delta else "")
 
     def delete_pages(self) -> None:
-        if not self.canvas.selection or self.canvas.mode in ("redact", "form"):
+        if not self.canvas.selection or self.canvas.mode in ("redact", "form", "annot"):
             return
-        count = len(self.canvas.selection)
+        uids = set(self.canvas.selection)
+        count = len(uids)
         with self.model.edit("删除页面"):
-            self.model.remove_refs(self.canvas.selection)
+            self.model.remove_refs(uids)
+        self.canvas.drop_annotations(uids)
         self.canvas.clear_selection()
         self._flash(f"已删除 {count} 页（Ctrl+Z 可撤销）")
 
     def undo(self) -> None:
+        if self.canvas.mode == "annot" and self.canvas.annotation_count() > 0:
+            if self.canvas.undo_last_annotation():
+                self._flash("已撤销上一条标注（尚未应用到 PDF）")
+                return
         if self.canvas.mode == "form":
             pending = self.canvas.form_pending_count()
             self.canvas.set_mode("browse")      # 先退出填写；有没应用的输入就只丢弃、不再往下撤
@@ -1039,10 +1251,14 @@ class MainWindow(QMainWindow):
             return
         label = self.model.undo()
         self.canvas.marks.clear()
+        self.canvas.clear_annotations()
         self.canvas.rebuild()
         self._flash(f"已撤销：{label}" if label else "没有可撤销的操作")
 
     def redo(self) -> None:
+        if self.canvas.mode == "annot" and self.canvas.annotation_count() > 0:
+            self._flash("请先应用或清除未应用的标注，再重做页面操作")
+            return
         if self.canvas.mode == "form":
             pending = self.canvas.form_pending_count()
             self.canvas.set_mode("browse")
@@ -1055,6 +1271,7 @@ class MainWindow(QMainWindow):
             return
         label = self.model.redo()
         self.canvas.marks.clear()
+        self.canvas.clear_annotations()
         self.canvas.rebuild()
         self._flash(f"已重做：{label}" if label else "没有可重做的操作")
 
@@ -1097,6 +1314,66 @@ class MainWindow(QMainWindow):
         self._on_marks_changed(0)
         self._flash(message)
         self._refresh_actions()
+
+    # ------------------------------------------------------------------ #
+    # 标注（V5.2）
+    # ------------------------------------------------------------------ #
+    def _set_annot_mode(self, enabled: bool) -> None:
+        if enabled and not self.model.pages:
+            self._refresh_actions()
+            return
+        if enabled:
+            ref = self.canvas.current_ref()
+            self.annot_bar.setVisible(True)
+            self._activate_central_layout()
+            self.canvas.set_mode("annot", ref.uid if ref else None)
+            self._flash("标注：选形状 / 颜色 / 粗细后在页面上拖动绘制；文本点页输入，Enter 确认")
+        else:
+            if self.canvas.mode == "annot":
+                self.canvas.set_mode("browse")
+                self._flash("已退出标注")
+        self._refresh_actions()
+        self.canvas.setFocus()
+        self._on_annotations_changed(self.canvas.annotation_count())
+
+    def _apply_annotations(self) -> None:
+        if self.canvas.annotation_count() == 0:
+            self._flash("还没有待应用的标注")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            message = self.canvas.apply_annotations()
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("应用标注失败", exc)
+            return
+        QApplication.restoreOverrideCursor()
+        self._flash(message)
+        self._refresh_actions()
+
+    def _clear_annotations(self) -> None:
+        if self.canvas.annotation_count() == 0:
+            self._flash("没有待清除的标注")
+            return
+        self.canvas.clear_annotations()
+        self._flash("已清除未应用的标注")
+        self._refresh_actions()
+
+    def _commit_pending_annotations(self) -> bool:
+        """保存 / 打印 / 提取 / 拼版 / 拆分前，把还没应用的标注先叠进页面。"""
+        if self.canvas.annotation_count() == 0:
+            return True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            message = self.canvas.apply_annotations()
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("应用标注失败", exc)
+            return False
+        QApplication.restoreOverrideCursor()
+        self._flash(message)
+        self._refresh_actions()
+        return True
 
     # ------------------------------------------------------------------ #
     # 填写表单（V5）
@@ -1181,6 +1458,8 @@ class MainWindow(QMainWindow):
         refs = self.canvas.selected_refs() if dialog.use_selected() else list(self.model.pages)
         if not refs:
             refs = list(self.model.pages)
+        if not self._commit_pending_annotations():
+            return
         items = self.model.export_items(refs)
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1253,6 +1532,8 @@ class MainWindow(QMainWindow):
     def apply_split(self, tpl, refs: list, *, replace_in_place: bool = True,
                     out_path: str | None = None) -> bool:
         """执行拆分（对话框确认之后的部分；out_path 仅测试用，跳过另存为对话框）。"""
+        if not self._commit_pending_annotations():
+            return False
         items = self.model.export_items(refs)
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1342,6 +1623,8 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("打印 PDF")
         if dialog.exec() != QDialog.Accepted:
             return
+        if not self._commit_pending_annotations():
+            return
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -1415,6 +1698,8 @@ class MainWindow(QMainWindow):
         path = native_path(path)
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
+        if not self._commit_pending_annotations():
+            return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             written, problems = pdfcore.export_pages(self.model.export_items(refs), path)
@@ -1440,6 +1725,8 @@ class MainWindow(QMainWindow):
             else:
                 self.canvas.set_mode("browse")
                 self._refresh_actions()
+        if not self._commit_pending_annotations():
+            return
         start = self.settings.get("last_dir") or ""
         if self._saved_path:
             default = self._saved_path

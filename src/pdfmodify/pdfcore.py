@@ -17,6 +17,7 @@ UI 层完全不碰 fitz，这样：
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import secrets
@@ -663,6 +664,119 @@ def iter_pdf_paths(args) -> list[str]:
         if os.path.isfile(path) and path.lower().endswith(".pdf"):
             result.append(path)
     return result
+
+
+def _parse_hex_color(value: object, fallback: tuple[float, float, float] = (0.898, 0.224, 0.208)
+                     ) -> tuple[float, float, float]:
+    text = str(value or "").strip().lstrip("#")
+    if len(text) == 6:
+        try:
+            return (int(text[0:2], 16) / 255.0, int(text[2:4], 16) / 255.0,
+                    int(text[4:6], 16) / 255.0)
+        except ValueError:
+            pass
+    return fallback
+
+
+def apply_page_annotations(doc: fitz.Document, page_no: int,
+                           annotations: Sequence[dict]) -> int:
+    """把一批标注（视觉坐标 pt）叠加到页面最上方，不修改原 PDF 内容。
+
+    做法：新建一张同尺寸的透明叠加页，用矢量图形画矩形 / 椭圆 / 箭头 / 文本，
+    再用 show_pdf_page(overlay=True) 挂到原页内容流最后——原页的文字、图片、
+    矢量图形和表单控件都原样保留，只是视觉上多了一层标注。
+    每个字典：
+      {"shape": "rect"|"ellipse", "rect": (x0,y0,x1,y1), "color": "#RRGGBB", "width": 3}
+      {"shape": "arrow", "p1": (x,y), "p2": (x,y), "color": ..., "width": ...}
+      {"shape": "text", "pos": (x,y), "text": "...", "color": ..., "width": ...}
+    """
+    if not annotations or not doc_is_open(doc) or not (0 <= page_no < doc.page_count):
+        return 0
+    page = doc.load_page(page_no)
+    page_rect = fitz.Rect(page.rect)
+    width_pt, height_pt = page_rect.width, page_rect.height
+    if width_pt <= 0 or height_pt <= 0:
+        return 0
+
+    overlay = fitz.open()
+    applied = 0
+    try:
+        op = overlay.new_page(width=width_pt, height=height_pt)
+        shape = op.new_shape()
+        texts: list[tuple[tuple[float, float], str, float, tuple[float, float, float]]] = []
+        for spec in annotations:
+            try:
+                kind = str(spec.get("shape") or "")
+                color = _parse_hex_color(spec.get("color"))
+                width = max(0.2, min(80.0, float(spec.get("width") or 3.0)))
+                if kind in ("rect", "ellipse"):
+                    rect = fitz.Rect(spec.get("rect") or (0, 0, 0, 0)) & page_rect
+                    if rect.is_empty or rect.width < 0.5 or rect.height < 0.5:
+                        continue
+                    if kind == "rect":
+                        shape.draw_rect(rect)
+                    else:
+                        shape.draw_oval(rect)
+                    shape.finish(color=color, width=width, closePath=True, lineCap=1, lineJoin=1)
+                    applied += 1
+                elif kind == "arrow":
+                    raw1 = spec.get("p1") or (0, 0)
+                    raw2 = spec.get("p2") or (0, 0)
+                    p1 = fitz.Point(max(page_rect.x0, min(float(raw1[0]), page_rect.x1)),
+                                    max(page_rect.y0, min(float(raw1[1]), page_rect.y1)))
+                    p2 = fitz.Point(max(page_rect.x0, min(float(raw2[0]), page_rect.x1)),
+                                    max(page_rect.y0, min(float(raw2[1]), page_rect.y1)))
+                    dx, dy = p2.x - p1.x, p2.y - p1.y
+                    length = math.hypot(dx, dy)
+                    if length < 0.5:
+                        continue
+                    ux, uy = dx / length, dy / length
+                    px, py = -uy, ux
+                    head = min(max(8.0, width * 3.5), length * 0.85)
+                    bx, by = p2.x - ux * head, p2.y - uy * head
+                    half = head * 0.42
+                    shape.draw_line(p1, fitz.Point(bx, by))
+                    shape.finish(color=color, width=width, closePath=False, lineCap=1, lineJoin=1)
+                    shape.draw_polyline([p2, fitz.Point(bx + px * half, by + py * half),
+                                         fitz.Point(bx - px * half, by - py * half)])
+                    shape.finish(color=color, fill=color, width=0.2, closePath=True,
+                                 lineJoin=1)
+                    applied += 1
+                elif kind == "text":
+                    text = str(spec.get("text") or "").strip()
+                    if not text:
+                        continue
+                    raw = spec.get("pos") or (0, 0)
+                    px = max(page_rect.x0, min(float(raw[0]), page_rect.x1))
+                    py = max(page_rect.y0, min(float(raw[1]), page_rect.y1))
+                    pos = fitz.Point(px, py)
+                    fontsize = max(6.0, width * 4.0)
+                    texts.append(((pos.x, pos.y), text, fontsize, color))
+                    applied += 1
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("跳过无法绘制的标注 %r: %s", spec, exc)
+                continue
+        shape.commit()
+
+        if texts:
+            # 内置中文黑体（非嵌入，体积只增几十 KB），中英文都能正常显示
+            for (x, y), text, fontsize, color in texts:
+                for index, line in enumerate(text.splitlines() or [text]):
+                    if not line:
+                        continue
+                    baseline = y + fontsize * (0.88 + index * 1.22)
+                    if baseline <= page_rect.y0 + 1 or baseline > page_rect.y1:
+                        continue
+                    op.insert_text((max(page_rect.x0 + 1, x), baseline), line,
+                                   fontsize=fontsize, fontname="china-s", color=color)
+
+        if applied:
+            page.show_pdf_page(page_rect, overlay, 0, overlay=True, keep_proportion=False)
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"叠加标注失败：{exc}") from exc
+    finally:
+        close_quietly(overlay)
+    return applied
 
 
 # --------------------------------------------------------------------------- #

@@ -12,17 +12,20 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Iterable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap, QTransform
+from PySide6.QtGui import (QBrush, QColor, QFont, QPainter, QPen, QPixmap, QPolygonF,
+                           QTransform)
 from PySide6.QtWidgets import (QFrame, QGraphicsProxyWidget, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsView, QLineEdit, QPlainTextEdit)
 
 from . import pdfcore
 from .model import Model, PageRef
-from .pageitem import MIN_BOX_PT, PageItem, RedactBox
+from .pageitem import (MIN_ANNOT_PT, MIN_BOX_PT, Annotation, AnnotationItem, PageItem,
+                       RedactBox, arrow_geometry)
 from .render import PixmapCache, bucket_for, render_ref, render_region
 
 BG = QColor("#17181A")
@@ -44,6 +47,7 @@ class Canvas(QGraphicsView):
     filesDropped = Signal(list, int)
     modeChanged = Signal(str)
     formChanged = Signal(int)          # 待应用的填写改动数（V5）
+    annotationsChanged = Signal(int)   # 待应用的标注数（V5.2）
     pageDoubleClicked = Signal(str)    # 浏览模式下双击页面（uid）；含表单的文档由主窗口进入填写模式
 
     def __init__(self, model: Model, parent=None) -> None:
@@ -94,6 +98,15 @@ class Canvas(QGraphicsView):
         self._band: dict | None = None
         self._redact_new: dict | None = None
         self._redact_drag: dict | None = None
+        # 标注（V5.2）：待应用的标注列表（uid -> [Annotation]），默认红色、矩形、3pt
+        self.annotations: dict[str, list[Annotation]] = {}
+        self.selected_annotation: AnnotationItem | None = None
+        self.annot_shape: str = "rect"
+        self.annot_color: str = "#E53935"
+        self.annot_width: float = 3.0
+        self._annot_new: dict | None = None
+        self._annot_drag: dict | None = None
+        self._annot_text: dict | None = None
         self._panning: QPoint | None = None
         self._indicator: QGraphicsRectItem | None = None
         self._drop_index = -1
@@ -198,16 +211,21 @@ class Canvas(QGraphicsView):
         for uid in list(self.marks):
             if uid not in self.items:
                 del self.marks[uid]
+        for uid in list(self.annotations):
+            if uid not in self.items:
+                del self.annotations[uid]
 
         self.selection &= set(self.items)
         if self.current_uid not in self.items:
             self.current_uid = self.model.pages[0].uid if self.model.pages else ""
         self._sync_boxes()
+        self._sync_annotations()
         if self.mode == "form":
             self._sync_form_overlays()
         self.relayout()
         self._apply_selection_to_items()
         self.marksChanged.emit(self.mark_count())
+        self.annotationsChanged.emit(self.annotation_count())
         self._schedule_render(0)
         self.viewport().update()
 
@@ -827,6 +845,244 @@ class Canvas(QGraphicsView):
         x1, y1 = inv(rect.right(), rect.bottom())
         return min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)
 
+    def _display_to_visual_point(self, ref: PageRef, x: float, y: float) -> tuple[float, float]:
+        """显示坐标点（含用户旋转）→ 页面视觉坐标（page.rect 空间）。"""
+        pw, ph = self.model.page_size(ref)
+        rot = ref.rotate % 360
+        if rot == 90:
+            return y, ph - x
+        if rot == 180:
+            return pw - x, ph - y
+        if rot == 270:
+            return pw - y, x
+        return x, y
+
+    # ------------------------------------------------------------------ #
+    # 标注（V5.2）：浮在页面上的矩形 / 椭圆 / 箭头 / 文本，不改原内容
+    # ------------------------------------------------------------------ #
+    def annotation_count(self) -> int:
+        return sum(len(v) for uid, v in self.annotations.items() if uid in self.items)
+
+    def set_annotation_style(self, shape: str | None = None, color: str | None = None,
+                             width: float | None = None) -> None:
+        if shape in ("rect", "ellipse", "arrow", "text"):
+            self.annot_shape = shape
+        if color:
+            q = QColor(str(color))
+            if q.isValid():
+                self.annot_color = q.name()
+        if width is not None:
+            try:
+                self.annot_width = max(0.5, min(20.0, float(width)))
+            except (TypeError, ValueError):
+                pass
+
+    def _sync_annotations(self) -> None:
+        for uid, item in self.items.items():
+            wanted = self.annotations.get(uid, []) if uid in self.items else []
+            items = item.annotations
+            while len(items) > len(wanted):
+                ann_item = items.pop()
+                if ann_item is self.selected_annotation:
+                    self.selected_annotation = None
+                self._scene.removeItem(ann_item)
+            for index, ann in enumerate(wanted):
+                if index < len(items):
+                    items[index].set_annotation(ann)
+                else:
+                    ann_item = AnnotationItem(self, uid, ann, item)
+                    ann_item.setParentItem(item)
+                    ann_item.setZValue(60)
+                    items.append(ann_item)
+
+    def _select_annotation(self, ann_item: AnnotationItem | None) -> None:
+        if self.selected_annotation is not None and self.selected_annotation is not ann_item:
+            self.selected_annotation.set_selected(False)
+        self.selected_annotation = ann_item
+        if ann_item is not None:
+            ann_item.set_selected(True)
+        self.viewport().update()
+
+    def delete_selected_annotation(self) -> bool:
+        ann_item = self.selected_annotation
+        if ann_item is None:
+            return False
+        item = self.items.get(ann_item.uid)
+        if item is None:
+            return False
+        try:
+            index = item.annotations.index(ann_item)
+        except ValueError:
+            return False
+        lst = self.annotations.get(ann_item.uid, [])
+        if 0 <= index < len(lst):
+            lst.pop(index)
+        self._select_annotation(None)
+        self._sync_annotations()
+        self.annotationsChanged.emit(self.annotation_count())
+        self.viewport().update()
+        return True
+
+    def clear_annotations(self) -> None:
+        self._cancel_annot_text()
+        self._annot_new = None
+        self._annot_drag = None
+        self.annotations.clear()
+        self._select_annotation(None)
+        self._sync_annotations()
+        self.annotationsChanged.emit(0)
+        self.viewport().update()
+
+    def undo_last_annotation(self) -> bool:
+        """撤销最后一条还没应用的标注（Ctrl+Z 在标注模式下的第一优先）。"""
+        for ref in reversed(self.model.pages):
+            lst = self.annotations.get(ref.uid)
+            if lst:
+                lst.pop()
+                self._select_annotation(None)
+                self._sync_annotations()
+                self.annotationsChanged.emit(self.annotation_count())
+                self.viewport().update()
+                return True
+        return False
+
+    def drop_annotations(self, uids: Iterable[str]) -> None:
+        removed = False
+        for uid in list(uids):
+            if self.annotations.pop(uid, None) is not None:
+                removed = True
+        if removed:
+            self._select_annotation(None)
+            self._sync_annotations()
+            self.annotationsChanged.emit(self.annotation_count())
+            self.viewport().update()
+
+    def rotate_annotations(self, uids: Iterable[str], delta: int) -> None:
+        """旋转页面时让还没应用的标注一起转过去（和标密框一致）。"""
+        delta %= 360
+        if delta not in (90, 180, 270):
+            return
+        changed = False
+        for uid in list(uids):
+            anns = self.annotations.get(uid)
+            ref = self.model.find(uid)
+            if not anns or ref is None:
+                continue
+            w0, h0 = self.model.display_size(ref)
+
+            def map_point(x: float, y: float) -> tuple[float, float]:
+                if delta == 90:
+                    return h0 - y, x
+                if delta == 180:
+                    return w0 - x, h0 - y
+                return y, w0 - x
+
+            for ann in anns:
+                if ann.shape in ("rect", "ellipse"):
+                    ax, ay = map_point(ann.x1, ann.y1)
+                    bx, by = map_point(ann.x2, ann.y2)
+                    ann.x1, ann.y1 = min(ax, bx), min(ay, by)
+                    ann.x2, ann.y2 = max(ax, bx), max(ay, by)
+                else:
+                    ann.x1, ann.y1 = map_point(ann.x1, ann.y1)
+                    if ann.shape == "arrow":
+                        ann.x2, ann.y2 = map_point(ann.x2, ann.y2)
+                changed = True
+        if changed:
+            self._sync_annotations()
+            self.viewport().update()
+
+    def _begin_annot_text(self, page: PageItem, local: QPointF) -> None:
+        """文本标注：在点击处弹出一个内嵌输入框，Enter 确认，Esc 取消。"""
+        self._commit_annot_text()
+        vp = self.mapFromScene(page.mapToScene(local))
+        editor = QLineEdit(self.viewport())
+        color = QColor(self.annot_color).name()
+        editor.setStyleSheet(
+            f"QLineEdit {{ background-color: #FFFFFF; border: 1.5px solid {color};"
+            f" border-radius: 3px; padding: 1px 4px; color: #111111; font-size: 14px; }}")
+        editor.setPlaceholderText("输入标注文字，Enter 确认，Esc 取消")
+        editor.setMinimumWidth(190)
+        editor.move(max(2, vp.x()), max(2, vp.y() - 11))
+        editor.show()
+        editor.setFocus(Qt.OtherFocusReason)
+        editor.returnPressed.connect(lambda e=editor: self._commit_annot_text(e))
+        editor.installEventFilter(self)
+        self._annot_text = {"uid": page.ref.uid, "anchor": QPointF(local), "editor": editor}
+
+    def _commit_annot_text(self, editor_only=None) -> None:
+        state = self._annot_text
+        if state is None:
+            return
+        if editor_only is not None and state["editor"] is not editor_only:
+            return
+        self._annot_text = None
+        editor: QLineEdit = state["editor"]
+        text = editor.text().strip()
+        try:
+            editor.removeEventFilter(self)
+        except Exception:  # noqa: BLE001
+            pass
+        editor.hide()
+        editor.deleteLater()
+        if text:
+            ann = Annotation("text", self.annot_color, self.annot_width,
+                             state["anchor"].x(), state["anchor"].y(), text=text)
+            self.annotations.setdefault(state["uid"], []).append(ann)
+            self._sync_annotations()
+            self.annotationsChanged.emit(self.annotation_count())
+        self.viewport().update()
+        self.setFocus()
+
+    def _cancel_annot_text(self) -> None:
+        state = self._annot_text
+        if state is None:
+            return
+        self._annot_text = None
+        editor: QLineEdit = state["editor"]
+        try:
+            editor.removeEventFilter(self)
+        except Exception:  # noqa: BLE001
+            pass
+        editor.hide()
+        editor.deleteLater()
+
+    def apply_annotations(self) -> str:
+        """把待应用的标注叠加到 PDF 页面上方（原内容不动），之后可 Ctrl+Z 撤销。"""
+        self._commit_annot_text()
+        pending = [r for r in self.model.pages if self.annotations.get(r.uid)]
+        if not pending:
+            return "没有待应用的标注"
+        total = 0
+        pages = 0
+        for ref in pending:
+            specs: list[dict] = []
+            for ann in list(self.annotations.get(ref.uid, [])):
+                spec: dict = {"shape": ann.shape, "color": ann.color, "width": ann.width}
+                if ann.shape in ("rect", "ellipse"):
+                    x, y, w, h = self._display_to_visual(ref, ann.bbox())
+                    spec["rect"] = (x, y, x + w, y + h)
+                elif ann.shape == "arrow":
+                    spec["p1"] = self._display_to_visual_point(ref, ann.x1, ann.y1)
+                    spec["p2"] = self._display_to_visual_point(ref, ann.x2, ann.y2)
+                elif ann.shape == "text":
+                    spec["pos"] = self._display_to_visual_point(ref, ann.x1, ann.y1)
+                    spec["text"] = ann.text
+                specs.append(spec)
+            applied = self.model.apply_annotations(ref, specs)
+            if applied:
+                total += applied
+                pages += 1
+                self.annotations[ref.uid] = []
+        self._select_annotation(None)
+        self._sync_annotations()
+        self.annotationsChanged.emit(self.annotation_count())
+        self._schedule_render(0)
+        self.viewport().update()
+        if total == 0:
+            return "标注没有应用成功"
+        return f"已应用标注 {total} 处（{pages} 页，叠加在原内容上方）"
+
     # ------------------------------------------------------------------ #
     # 模式
     # ------------------------------------------------------------------ #
@@ -840,6 +1096,11 @@ class Canvas(QGraphicsView):
         previous = self.mode
         if previous == "form":
             self._clear_form_overlays()
+        if previous == "annot":
+            self._cancel_annot_text()
+            self._annot_new = None
+            self._annot_drag = None
+            self._select_annotation(None)
         self.mode = mode
         if mode == "redact":
             uid = focus_uid or self.current_uid
@@ -865,9 +1126,22 @@ class Canvas(QGraphicsView):
             self._build_form_overlays()
             self._set_cursor(Qt.ArrowCursor)
             self._focus_first_form_field(uid)
+        elif mode == "annot":
+            uid = focus_uid or self.current_uid
+            if not uid or uid not in self.items:
+                uid = self.model.pages[0].uid if self.model.pages else ""
+            if uid:
+                self.current_uid = uid
+                self.select([uid])
+                self.ensure_visible(uid)
+            self._sync_boxes()
+            self._sync_annotations()
+            self._set_cursor(Qt.CrossCursor)
         else:
             self._select_box(None)
+            self._select_annotation(None)
             self._sync_boxes()
+            self._sync_annotations()
             self._set_cursor(Qt.ArrowCursor)
         self._vis = None
         self.modeChanged.emit(self.mode)
@@ -1220,6 +1494,12 @@ class Canvas(QGraphicsView):
         return False
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if self._annot_text is not None and obj is self._annot_text.get("editor"):
+            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                self._cancel_annot_text()
+                return True
+            if event.type() == QEvent.FocusOut:
+                QTimer.singleShot(0, lambda e=obj: self._commit_annot_text(e))
         if obj in self._form_widget_index and event.type() == QEvent.KeyPress:
             if self._handle_form_widget_key(obj, event):
                 return True
@@ -1376,6 +1656,9 @@ class Canvas(QGraphicsView):
         """
         self.viewport().setCursor(shape)
 
+    def _mode_cursor(self):
+        return Qt.CrossCursor if self.mode in ("redact", "annot") else Qt.ArrowCursor
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
         if event.button() == Qt.MiddleButton:
@@ -1408,6 +1691,47 @@ class Canvas(QGraphicsView):
 
         item = self.itemAt(pos)
         page = self._page_of(item)
+
+        if self.mode == "annot":
+            if self._annot_text is not None:
+                self._commit_annot_text()
+                event.accept()
+                return
+            scene_pos = self.mapToScene(pos)
+            hit_ann = item if isinstance(item, AnnotationItem) else None
+            if hit_ann is None:
+                for candidate in self.scene().items(scene_pos):
+                    if isinstance(candidate, AnnotationItem):
+                        hit_ann = candidate
+                        page = self._page_of(candidate)
+                        break
+            if hit_ann is not None and page is not None:
+                item = hit_ann
+                self._select_annotation(item)
+                self._annot_drag = {
+                    "item": item,
+                    "ann": item.annotation(),
+                    "origin": item.annotation().clone(),
+                    "press": page.mapFromScene(scene_pos),
+                    "page": page,
+                }
+                event.accept()
+                return
+            if page is not None:
+                self._select_annotation(None)
+                local = page.mapFromScene(scene_pos)
+                if self.annot_shape == "text":
+                    self._begin_annot_text(page, local)
+                else:
+                    self._annot_new = {"page": page, "shape": self.annot_shape,
+                                       "start": QPointF(local), "current": QPointF(local),
+                                       "color": self.annot_color, "width": self.annot_width}
+                    self.viewport().update()
+                event.accept()
+                return
+            self._select_annotation(None)
+            event.accept()
+            return
 
         if self.mode == "redact":
             if isinstance(item, RedactBox):
@@ -1467,6 +1791,43 @@ class Canvas(QGraphicsView):
             event.accept()
             return
 
+        if self._annot_new is not None:
+            state = self._annot_new
+            page: PageItem = state["page"]
+            current = page.mapFromScene(self.mapToScene(pos))
+            state["current"] = QPointF(current)
+            self.viewport().update()
+            event.accept()
+            return
+
+        if self._annot_drag is not None:
+            state = self._annot_drag
+            page: PageItem = state["page"]
+            local = page.mapFromScene(self.mapToScene(pos))
+            press = state["press"]
+            origin: Annotation = state["origin"]
+            dx, dy = local.x() - press.x(), local.y() - press.y()
+            bounds = page.page_rect_pt()
+            bbox = origin.bbox()
+            if bbox.width() <= bounds.width():
+                dx = max(bounds.left() - bbox.left(),
+                         min(dx, bounds.right() - bbox.right()))
+            else:
+                dx = bounds.center().x() - bbox.center().x()
+            if bbox.height() <= bounds.height():
+                dy = max(bounds.top() - bbox.top(),
+                         min(dy, bounds.bottom() - bbox.bottom()))
+            else:
+                dy = bounds.center().y() - bbox.center().y()
+            moved = origin.clone()
+            moved.translate(dx, dy)
+            ann: Annotation = state["ann"]
+            ann.x1, ann.y1 = moved.x1, moved.y1
+            ann.x2, ann.y2 = moved.x2, moved.y2
+            state["item"].set_annotation(ann)
+            event.accept()
+            return
+
         if self._redact_new is not None:
             page: PageItem = self._redact_new["page"]
             current = page.mapFromScene(self.mapToScene(pos))
@@ -1523,22 +1884,59 @@ class Canvas(QGraphicsView):
             self._hover_check = None
             self.viewport().update()
         if self._panning is None and self._drag is None:
-            self._set_cursor(Qt.CrossCursor if self.mode == "redact" else Qt.ArrowCursor)
+            self._set_cursor(self._mode_cursor())
         super().leaveEvent(event)
 
     def focusOutEvent(self, event) -> None:  # noqa: N802
         # Alt+Tab 切走时可能收不到中键松开，别把"抓住"的手形留在画布上
         if self._panning is not None:
             self._panning = None
-            self._set_cursor(Qt.CrossCursor if self.mode == "redact" else Qt.ArrowCursor)
+            self._set_cursor(self._mode_cursor())
         super().focusOutEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._panning is not None:
             self._panning = None
-            self._set_cursor(Qt.CrossCursor if self.mode == "redact" else Qt.ArrowCursor)
+            self._set_cursor(self._mode_cursor())
             self._hover_check = None       # 重新判定悬停，光标该是手就还是手
             self._update_hover_check(event.position().toPoint())
+            event.accept()
+            return
+
+        if self._annot_new is not None:
+            state = self._annot_new
+            self._annot_new = None
+            page: PageItem = state["page"]
+            start: QPointF = state["start"]
+            current: QPointF = state["current"]
+            bounds = page.page_rect_pt()
+            shape = state["shape"]
+            created: Annotation | None = None
+            if shape == "arrow":
+                if math.hypot(current.x() - start.x(), current.y() - start.y()) >= MIN_ANNOT_PT:
+                    x1 = max(bounds.left(), min(start.x(), bounds.right()))
+                    y1 = max(bounds.top(), min(start.y(), bounds.bottom()))
+                    x2 = max(bounds.left(), min(current.x(), bounds.right()))
+                    y2 = max(bounds.top(), min(current.y(), bounds.bottom()))
+                    if math.hypot(x2 - x1, y2 - y1) >= MIN_ANNOT_PT:
+                        created = Annotation("arrow", state["color"], state["width"], x1, y1, x2, y2)
+            else:
+                rect = QRectF(start, current).normalized().intersected(bounds)
+                if rect.width() >= MIN_ANNOT_PT and rect.height() >= MIN_ANNOT_PT:
+                    created = Annotation(shape, state["color"], state["width"],
+                                         rect.left(), rect.top(), rect.right(), rect.bottom())
+            if created is not None:
+                self.annotations.setdefault(page.ref.uid, []).append(created)
+                self._sync_annotations()
+                self._select_annotation(page.annotations[-1] if page.annotations else None)
+                self.annotationsChanged.emit(self.annotation_count())
+            self.viewport().update()
+            event.accept()
+            return
+
+        if self._annot_drag is not None:
+            self._annot_drag = None
+            self.viewport().update()
             event.accept()
             return
 
@@ -1803,6 +2201,17 @@ class Canvas(QGraphicsView):
             if self.delete_selected_box():
                 event.accept()
                 return
+        if self.mode == "annot" and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            if self.delete_selected_annotation():
+                event.accept()
+                return
+        if event.key() == Qt.Key_Escape and self.mode == "annot":
+            if self._annot_text is not None:
+                self._cancel_annot_text()
+            else:
+                self.set_mode("browse")
+            event.accept()
+            return
         if event.key() == Qt.Key_Escape and self.mode == "redact":
             self.set_mode("browse")
             event.accept()
@@ -1860,6 +2269,37 @@ class Canvas(QGraphicsView):
             painter.setPen(QPen(ACCENT, 1.0, Qt.DashLine))
             painter.setBrush(QBrush(ACCENT_SOFT))
             painter.drawRect(self._band["rect"])
+
+        if self._annot_new is not None:
+            state = self._annot_new
+            page: PageItem = state["page"]
+            start: QPointF = state["start"]
+            current: QPointF = state["current"]
+            color = QColor(state["color"])
+            width_px = max(1.0, float(state["width"]) * max(0.2, self.zoom))
+
+            def to_view(point: QPointF) -> QPointF:
+                return QPointF(self.mapFromScene(page.mapToScene(point)))
+
+            pen = QPen(color, width_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            shape = state["shape"]
+            if shape == "arrow":
+                geom = arrow_geometry(start.x(), start.y(), current.x(), current.y(),
+                                      float(state["width"]))
+                if geom is not None:
+                    (bx, by), head = geom
+                    painter.drawLine(to_view(start), to_view(QPointF(bx, by)))
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(color))
+                    painter.drawPolygon(QPolygonF([to_view(QPointF(x, y)) for x, y in head]))
+            else:
+                rvp = QRectF(to_view(start), to_view(current)).normalized()
+                if shape == "ellipse":
+                    painter.drawEllipse(rvp)
+                else:
+                    painter.drawRect(rvp)
 
         if self._redact_new is not None:
             page: PageItem = self._redact_new["page"]

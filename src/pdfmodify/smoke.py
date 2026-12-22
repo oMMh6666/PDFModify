@@ -161,6 +161,38 @@ def run(report_path: str) -> int:
         cprobe.close()
         pdfcore.close_quietly(cdoc)
 
+        # ---- V5.2：标注叠加（不改原内容、支持 4 种形状、导出保留）----
+        adoc = pdfcore.open_document(plain)
+        before_text = adoc[0].get_text()
+        acount = pdfcore.apply_page_annotations(adoc, 0, [
+            {"shape": "rect", "rect": (30, 30, 200, 90), "color": "#E53935", "width": 3.0},
+            {"shape": "ellipse", "rect": (220, 30, 360, 90), "color": "#1E88E5", "width": 3.0},
+            {"shape": "arrow", "p1": (30, 120), "p2": (180, 150), "color": "#43A047", "width": 3.0},
+            {"shape": "text", "pos": (30, 190), "text": "标注测试", "color": "#E53935", "width": 3.0},
+        ])
+        after_text = adoc[0].get_text()
+        check("标注：4 种形状叠加到页面上方", acount == 4, f"count={acount}")
+        check("标注：原 PDF 文字保留", "KEEP-THIS-LINE" in after_text
+              and all(line in after_text for line in before_text.splitlines() if line.strip()))
+        apix = pdfcore.render_page_pixmap(adoc, 0, 800)
+        red = 0
+        for y in range(0, apix.height, 2):
+            for x in range(0, apix.width, 2):
+                r_, g_, b_ = apix.pixel(x, y)
+                if r_ > 160 and g_ < 120 and b_ < 120:
+                    red += 1
+        check("标注：渲染出红色标注", red > 30, f"{red} px")
+        aout = os.path.join(tmp, "annot_out.pdf")
+        awritten, aproblems = pdfcore.export_pages([pdfcore.ExportItem(adoc, 0)], aout)
+        aprobe = fitz.open(aout)
+        check("标注：导出后保留（标注文字 + 原文字都在）",
+              awritten == 1 and not aproblems
+              and "标注测试" in "".join(aprobe.load_page(0).get_text().split())
+              and "KEEP-THIS-LINE" in aprobe.load_page(0).get_text(),
+              f"written={awritten} problems={aproblems}")
+        aprobe.close()
+        pdfcore.close_quietly(adoc)
+
         tpls = default_templates()
         nup_path = os.path.join(tmp, "nup.pdf")
         nup_doc, sheets = pdfcore.build_nup_document(

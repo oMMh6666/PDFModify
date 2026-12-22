@@ -11,8 +11,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap
+import math
+from dataclasses import dataclass
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPen, QPixmap,
+                           QPolygonF)
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QGraphicsRectItem
 
 PAGE_BG = QColor("#FFFFFF")
@@ -23,6 +27,157 @@ BORDER_SELECTED = QColor("#2F7BF6")
 HANDLE_PT = 4.0          # 手柄半边长（pt）
 HANDLE_HIT_PT = 7.0      # 手柄命中半径（pt）
 MIN_BOX_PT = 3.0         # 标密框最小尺寸
+MIN_ANNOT_PT = 4.0       # 标注最小尺寸（太小的拖动忽略）
+
+
+def arrow_geometry(x1: float, y1: float, x2: float, y2: float,
+                   width: float) -> tuple[tuple[float, float], list[tuple[float, float]]] | None:
+    """箭头的线段终点与三角箭头（纯数学，画布和 PDF 导出共用同一口径）。
+
+    返回 (线段终点, [尖端, 左翼, 右翼])；起终点重合时返回 None。
+    """
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy)
+    if length < 0.01:
+        return None
+    ux, uy = dx / length, dy / length
+    px, py = -uy, ux
+    head = min(max(8.0, width * 3.5), length * 0.85)
+    bx, by = x2 - ux * head, y2 - uy * head
+    half = head * 0.42
+    return ((bx, by), [(x2, y2), (bx + px * half, by + py * half),
+                       (bx - px * half, by - py * half)])
+
+
+@dataclass
+class Annotation:
+    """一条待应用的标注（坐标 = 页面显示坐标 pt，含用户旋转）。"""
+
+    shape: str               # rect / ellipse / arrow / text
+    color: str
+    width: float
+    x1: float
+    y1: float
+    x2: float = 0.0
+    y2: float = 0.0
+    text: str = ""
+
+    def clone(self) -> "Annotation":
+        return Annotation(self.shape, self.color, self.width,
+                          self.x1, self.y1, self.x2, self.y2, self.text)
+
+    def text_font_size(self) -> float:
+        # 标注栏只有一个“粗细”控件：形状当线宽，文本按 ×4 当字号（默认 3 → 12pt）
+        return max(6.0, float(self.width) * 4.0)
+
+    def bbox(self) -> QRectF:
+        if self.shape in ("rect", "ellipse"):
+            return QRectF(self.x1, self.y1, self.x2 - self.x1, self.y2 - self.y1).normalized()
+        if self.shape == "arrow":
+            return QRectF(QPointF(self.x1, self.y1), QPointF(self.x2, self.y2)).normalized()
+        # text 的实际边界由图元按字体量；这里给一个近似框，供移动/选中判断
+        size = self.text_font_size()
+        lines = self.text.splitlines() or [""]
+        width = max(len(line) for line in lines) * size
+        return QRectF(self.x1, self.y1, max(size, width), max(size, len(lines) * size * 1.3))
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.x1 += dx
+        self.y1 += dy
+        self.x2 += dx
+        self.y2 += dy
+
+
+class AnnotationItem(QGraphicsObject):
+    """浮在页面之上的标注图元：只描边/写字，不填充、不擦除原页面内容。"""
+
+    def __init__(self, canvas, uid: str, annotation: Annotation, page: "PageItem") -> None:
+        super().__init__(page)
+        self.canvas = canvas
+        self.uid = uid
+        self.page = page
+        self.ann = annotation
+        self.selected = False
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+        self.setZValue(60)
+
+    def annotation(self) -> Annotation:
+        return self.ann
+
+    def set_annotation(self, annotation: Annotation) -> None:
+        self.prepareGeometryChange()
+        self.ann = annotation
+        self.update()
+
+    def set_selected(self, selected: bool) -> None:
+        if selected != self.selected:
+            self.selected = selected
+            self.update()
+
+    def _font(self) -> QFont:
+        font = QFont("Microsoft YaHei")
+        font.setPointSizeF(self.ann.text_font_size())
+        return font
+
+    def content_rect(self) -> QRectF:
+        ann = self.ann
+        if ann.shape in ("rect", "ellipse"):
+            return ann.bbox()
+        if ann.shape == "arrow":
+            return ann.bbox()
+        font = self._font()
+        metrics = QFontMetricsF(font)
+        lines = ann.text.splitlines() or [""]
+        width = max(metrics.horizontalAdvance(line) for line in lines)
+        height = metrics.lineSpacing() * len(lines)
+        return QRectF(ann.x1, ann.y1, max(1.0, width), max(1.0, height))
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        pad = max(float(self.ann.width), 8.0) + 6.0
+        return self.content_rect().adjusted(-pad, -pad, pad, pad)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        ann = self.ann
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        color = QColor(ann.color)
+        if not color.isValid():
+            color = QColor("#E53935")
+        pen = QPen(color, max(0.2, float(ann.width)))
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+
+        if ann.shape == "rect":
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(ann.bbox())
+        elif ann.shape == "ellipse":
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(ann.bbox())
+        elif ann.shape == "arrow":
+            geom = arrow_geometry(ann.x1, ann.y1, ann.x2, ann.y2, float(ann.width))
+            if geom is not None:
+                (bx, by), head = geom
+                painter.setPen(pen)
+                painter.drawLine(QPointF(ann.x1, ann.y1), QPointF(bx, by))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(color))
+                painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in head]))
+        elif ann.shape == "text" and ann.text:
+            font = self._font()
+            painter.setFont(font)
+            painter.setPen(QPen(color))
+            painter.setBrush(Qt.NoBrush)
+            rect = self.content_rect()
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip, ann.text)
+
+        if self.selected:
+            sel = QPen(QColor("#2F7BF6"), 1.2, Qt.DashLine)
+            sel.setCosmetic(True)
+            painter.setPen(sel)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.content_rect().adjusted(-3, -3, 3, 3))
 
 
 class PageItem(QGraphicsObject):
@@ -47,6 +202,7 @@ class PageItem(QGraphicsObject):
         self._detail_ppp = 0.0
         self._detail_version = -1
         self.boxes: list["RedactBox"] = []
+        self.annotations: list["AnnotationItem"] = []
         self.setAcceptedMouseButtons(Qt.NoButton)
         self.setAcceptHoverEvents(False)
         self.setCacheMode(QGraphicsItem.NoCache)
