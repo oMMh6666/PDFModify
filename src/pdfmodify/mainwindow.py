@@ -10,8 +10,8 @@ from PySide6.QtGui import (QAction, QColor, QKeySequence, QPainter, QPixmap, QTr
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPushButton, QSlider, QToolBar, QToolButton, QVBoxLayout,
-                               QWidget)
+                               QMessageBox, QPlainTextEdit, QPushButton, QSlider, QToolBar, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
 from .canvas import Canvas
@@ -381,12 +381,17 @@ class MainWindow(QMainWindow):
         self.annot_text_tag = QLabel("内容")
         self.annot_text_tag.setObjectName("hint")
         layout.addWidget(self.annot_text_tag)
-        self.annot_text_edit = QLineEdit()
-        self.annot_text_edit.setPlaceholderText("修改标注文字（也支持在页面上双击文字）")
+        self.annot_text_edit = QPlainTextEdit()
+        self.annot_text_edit.setPlaceholderText("修改标注文字（Enter 换行）")
         self.annot_text_edit.setFixedWidth(160)
-        self.annot_text_edit.setToolTip("修改选中文本标注的内容；输入即时生效，Enter 回到画布，Esc 取消选中的文字框")
-        self.annot_text_edit.textEdited.connect(self._on_annot_text_edited)
-        self.annot_text_edit.returnPressed.connect(lambda: self.canvas.setFocus())
+        self.annot_text_edit.setFixedHeight(30)
+        self.annot_text_edit.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.annot_text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.annot_text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.annot_text_edit.setTabChangesFocus(True)
+        self.annot_text_edit.setToolTip("修改选中文本标注的内容（支持多行，Enter 换行）；输入即时生效")
+        self.annot_text_edit.textChanged.connect(
+            lambda: self._on_annot_text_edited(self.annot_text_edit.toPlainText()))
         layout.addWidget(self.annot_text_edit)
 
         layout.addStretch(1)
@@ -471,9 +476,9 @@ class MainWindow(QMainWindow):
         self.annot_text_tag.setVisible(is_text)
         self.annot_text_edit.setVisible(is_text)
         if is_text and not self.annot_text_edit.hasFocus():
-            if self.annot_text_edit.text() != ann.text:
+            if self.annot_text_edit.toPlainText() != ann.text:
                 self.annot_text_edit.blockSignals(True)
-                self.annot_text_edit.setText(ann.text)
+                self.annot_text_edit.setPlainText(ann.text)
                 self.annot_text_edit.blockSignals(False)
         self._update_annot_label()
 
@@ -1473,7 +1478,7 @@ class MainWindow(QMainWindow):
             self.annot_bar.setVisible(True)
             self._activate_central_layout()
             self.canvas.set_mode("annot", ref.uid if ref else None)
-            self._flash("标注：选形状 / 颜色 / 粗细后在页面上拖动绘制；文本点页输入，Enter 确认")
+            self._flash("标注：选形状 / 颜色 / 粗细后在页面上拖动绘制；文本点页输入，Enter 换行、Ctrl+Enter 确认")
         else:
             if self.canvas.mode == "annot":
                 self.canvas.set_mode("browse")

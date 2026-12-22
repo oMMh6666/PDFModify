@@ -155,14 +155,14 @@ def stylesheet(theme: str) -> str:
     /* 注意：QSpinBox/QDoubleSpinBox 故意不放进这里。
        一给它们加 border/padding，上下箭头子控件就没尺寸了，数字会被挤成 "?"；
        让它们走调色板的默认绘制，深色下一样好看。 */
-    QLineEdit, QComboBox {{
+    QLineEdit, QPlainTextEdit, QComboBox {{
         background: {c['bg']};
         border: 1px solid {c['border']};
         border-radius: 5px;
         padding: 5px 8px;
         selection-background-color: {c['accent']};
     }}
-    QLineEdit:focus, QComboBox:focus {{ border: 1px solid {c['accent']}; }}
+    QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border: 1px solid {c['accent']}; }}
     QComboBox QAbstractItemView {{
         background: {c['panel_alt']};
         border: 1px solid {c['border']};

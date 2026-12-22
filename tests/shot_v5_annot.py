@@ -97,8 +97,8 @@ def draw_annotations(win: MainWindow, fields: dict) -> None:
     pump(120)
     editor = c._annot_text["editor"] if c._annot_text else None
     if editor is not None:
-        editor.setText("合计需复核")
-        QTest.keyClick(editor, Qt.Key_Return)
+        editor.setPlainText("合计需复核")
+        QTest.keyClick(editor, Qt.Key_Return, Qt.ControlModifier)
     pump(250)
 
     # 5) 选中红色矩形并稍微旋转：展示 V5.3 的手柄与属性编辑条

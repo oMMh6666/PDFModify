@@ -18,8 +18,9 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import fitz  # noqa: E402
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtGui import QTextCursor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLineEdit, QMenu, QSlider, QToolBar  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QMenu, QPlainTextEdit, QSlider, QToolBar  # noqa: E402
 
 from pdfmodify import pdfcore  # noqa: E402
 from pdfmodify.mainwindow import MainWindow  # noqa: E402
@@ -288,16 +289,25 @@ def ui_tests() -> None:
     QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, p)
     pump(100)
     editor = c._annot_text["editor"] if c._annot_text else None
-    check("文本形状：点击页面弹出内嵌输入框", isinstance(editor, QLineEdit), str(type(editor).__name__))
+    check("文本形状：点击页面弹出内嵌多行输入框",
+          isinstance(editor, QPlainTextEdit), str(type(editor).__name__))
     if editor is not None:
-        editor.setText("重点看这里")
+        editor.setPlainText("重点看这里")
+        editor.moveCursor(QTextCursor.MoveOperation.End)
         QTest.keyClick(editor, Qt.Key_Return)
+        QTest.keyClicks(editor, "line2")
+        pump(80)
+        still_editing = c._annot_text is not None and editor.toPlainText() == "重点看这里\nline2"
+        QTest.keyClick(editor, Qt.Key_Return, Qt.ControlModifier)
         pump(120)
+    else:
+        still_editing = False
     texts = [a for a in c.annotations[uid] if a.shape == "text"]
-    check("输入中文 + Enter → 生成文本标注（已标 4 处）",
-          c.annotation_count() == 4 and len(texts) == 1 and texts[0].text == "重点看这里"
+    check("输入中文，Enter 换行不提交，Ctrl+Enter 提交 → 生成两行文本标注（已标 4 处）",
+          still_editing and c.annotation_count() == 4 and len(texts) == 1
+          and texts[0].text == "重点看这里\nline2"
           and "已标 4 处" in win.annot_label.text(),
-          f"count={c.annotation_count()} label={win.annot_label.text()!r}")
+          f"count={c.annotation_count()} text={texts[0].text if texts else None!r} label={win.annot_label.text()!r}")
     check("待应用标注计入未保存改动（标题带 *）", win.is_dirty())
 
     print("\n[4. 修改选项：颜色 / 滑条 / 手动输入，写入 settings.json 并可恢复]")
@@ -374,8 +384,8 @@ def ui_tests() -> None:
     p = vp(70, 230); QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, p); pump(80)
     editor = c._annot_text["editor"] if c._annot_text else None
     if editor is not None:
-        editor.setText("界面标注ABC")
-        QTest.keyClick(editor, Qt.Key_Return)
+        editor.setPlainText("界面标注ABC")
+        QTest.keyClick(editor, Qt.Key_Return, Qt.ControlModifier)
         pump(100)
     doc = c.model.doc_of(c.model.pages[0])
     orig_words = {w[4] for w in doc.load_page(0).get_text("words")}

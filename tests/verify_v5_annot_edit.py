@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 import fitz  # noqa: E402
 from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLineEdit  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPlainTextEdit  # noqa: E402
 
 from pdfmodify import pdfcore  # noqa: E402
 from pdfmodify.mainwindow import MainWindow  # noqa: E402
@@ -332,10 +332,10 @@ def ui_tests() -> None:
     QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, click_pt)
     pump(100)
     editor = c._annot_text["editor"] if c._annot_text else None
-    check("文本形状：点页弹出内嵌输入框", isinstance(editor, QLineEdit), str(type(editor).__name__))
+    check("文本形状：点页弹出内嵌多行输入框", isinstance(editor, QPlainTextEdit), str(type(editor).__name__))
     if editor is not None:
-        editor.setText("OldText")
-        QTest.keyClick(editor, Qt.Key_Return)
+        editor.setPlainText("OldText")
+        QTest.keyClick(editor, Qt.Key_Return, Qt.ControlModifier)
         pump(140)
     texts = [a for a in c.annotations[uid] if a.shape == "text"]
     check("提交新建文本 → 新增 1 条并自动选中，内容输入框显示原文字",
@@ -343,8 +343,8 @@ def ui_tests() -> None:
           and c.selected_annotation.annotation() is texts[0]
           and win.annot_edit_bar.isVisible()
           and win.annot_text_edit.isVisible()
-          and win.annot_text_edit.text() == "OldText",
-          f"count={c.annotation_count()} text={win.annot_text_edit.text()!r}")
+          and win.annot_text_edit.toPlainText() == "OldText",
+          f"count={c.annotation_count()} text={win.annot_text_edit.toPlainText()!r}")
     tal = texts[0]
     win._annot_swatches["#43A047"].click()
     pump(70)
@@ -375,12 +375,12 @@ def ui_tests() -> None:
     pump(130)
     ed = c._annot_text["editor"] if c._annot_text else None
     check("双击已有文本 → 打开编辑框、预填 NewText、编辑同一对象",
-          isinstance(ed, QLineEdit) and ed.text() == "NewText"
+          isinstance(ed, QPlainTextEdit) and ed.toPlainText() == "NewText"
           and c._annot_text.get("existing") is sel,
-          f"text={ed.text() if ed else None!r}")
+          f"text={ed.toPlainText() if ed else None!r}")
     if ed is not None:
-        ed.setText("DoubleEdit")
-        QTest.keyClick(ed, Qt.Key_Return)
+        ed.setPlainText("DoubleEdit")
+        QTest.keyClick(ed, Qt.Key_Return, Qt.ControlModifier)
         pump(140)
     check("双击改字提交 → 替换同一条文本（数量仍 2），颜色/字号/旋转保留",
           tal.text == "DoubleEdit" and c.annotation_count() == 2
@@ -392,10 +392,11 @@ def ui_tests() -> None:
     QTest.keyClick(c, Qt.Key_F2)
     pump(110)
     ed = c._annot_text["editor"] if c._annot_text else None
-    check("选中文本按 F2 → 同样打开预填编辑框", isinstance(ed, QLineEdit) and ed.text() == "DoubleEdit")
+    check("选中文本按 F2 → 同样打开预填编辑框",
+          isinstance(ed, QPlainTextEdit) and ed.toPlainText() == "DoubleEdit")
     if ed is not None:
-        ed.setText("F2Edit")
-        QTest.keyClick(ed, Qt.Key_Return)
+        ed.setPlainText("F2Edit")
+        QTest.keyClick(ed, Qt.Key_Return, Qt.ControlModifier)
         pump(130)
     check("F2 改字提交 → 同对象更新为 F2Edit，不新增数量",
           tal.text == "F2Edit" and c.annotation_count() == 2, f"text={tal.text!r}")
@@ -405,17 +406,17 @@ def ui_tests() -> None:
     pump(100)
     ed = c._annot_text["editor"] if c._annot_text else None
     if ed is not None:
-        ed.setText("")
-        QTest.keyClick(ed, Qt.Key_Return)
+        ed.setPlainText("")
+        QTest.keyClick(ed, Qt.Key_Return, Qt.ControlModifier)
         pump(100)
-    check("编辑已有文本清空后回车 → 视为取消，不删除标注",
+    check("编辑已有文本清空后 Ctrl+Enter → 视为取消，不删除标注",
           tal.text == "F2Edit" and c.annotation_count() == 2 and c.selected_annotation is not None)
     c.setFocus()
     QTest.keyClick(c, Qt.Key_F2)
     pump(100)
     ed = c._annot_text["editor"] if c._annot_text else None
     if ed is not None:
-        ed.setText("ShouldNotSave")
+        ed.setPlainText("ShouldNotSave")
         QTest.keyClick(ed, Qt.Key_Escape)
         pump(90)
     check("编辑已有文本按 Esc → 取消修改，内容仍是 F2Edit",

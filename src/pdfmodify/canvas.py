@@ -1078,11 +1078,19 @@ class Canvas(QGraphicsView):
             self._sync_annotations()
             self.viewport().update()
 
+    def _fit_annot_text_editor(self, editor: QPlainTextEdit) -> None:
+        """内联标注输入框按实际行数自动增减高度，最多 200px（超出后内部滚动）。"""
+        lines = max(1, editor.document().blockCount())
+        line_h = QFontMetricsF(editor.font()).lineSpacing()
+        height = int(round(lines * line_h + 14))
+        editor.setFixedHeight(max(32, min(200, height)))
+
     def _begin_annot_text(self, page: PageItem, local: QPointF,
                           existing: AnnotationItem | None = None) -> None:
-        """文本标注：在点击处弹出内嵌输入框，Enter 确认，Esc 取消。
+        """文本标注：在点击处弹出内嵌多行输入框，Enter 换行，Ctrl+Enter 确认，Esc 取消。
 
-        existing 不为空时编辑这条已有文本（预填原内容、保留颜色/粗细/旋转），而不是新建。
+        点击别处（失焦）也会确认。existing 不为空时编辑这条已有文本（预填原内容、
+        保留颜色/粗细/旋转），而不是新建。
         """
         self._commit_annot_text()
         if existing is not None:
@@ -1097,19 +1105,28 @@ class Canvas(QGraphicsView):
             color = QColor(self.annot_color).name()
             text0 = ""
             uid = page.ref.uid
-        editor = QLineEdit(self.viewport())
+        editor = QPlainTextEdit(self.viewport())
+        font = QFont(editor.font())
+        font.setPixelSize(14)
+        editor.setFont(font)
         editor.setStyleSheet(
-            f"QLineEdit {{ background-color: #FFFFFF; border: 1.5px solid {color};"
-            f" border-radius: 3px; padding: 1px 4px; color: #111111; font-size: 14px; }}")
-        editor.setPlaceholderText("输入标注文字，Enter 确认，Esc 取消")
-        editor.setText(text0)
-        editor.setMinimumWidth(200)
-        editor.move(max(2, int(vp.x())), max(2, int(vp.y()) - 11))
+            f"QPlainTextEdit {{ background-color: #FFFFFF; border: 1.5px solid {color};"
+            f" border-radius: 3px; padding: 2px 4px; color: #111111; font-size: 14px; }}")
+        editor.setPlaceholderText("输入标注文字，Enter 换行，Ctrl+Enter 确认")
+        editor.setToolTip("输入标注文字：Enter 换行，Ctrl+Enter 确认，Esc 取消；点击别处也会确认")
+        editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        editor.setFixedWidth(280)
+        editor.setPlainText(text0)
+        self._fit_annot_text_editor(editor)
+        x = min(max(2, int(vp.x())), max(2, self.viewport().width() - 284))
+        editor.move(x, max(2, int(vp.y()) - 6))
         editor.show()
         editor.setFocus(Qt.OtherFocusReason)
         if existing is not None:
             editor.selectAll()
-        editor.returnPressed.connect(lambda e=editor: self._commit_annot_text(e))
+        editor.textChanged.connect(lambda e=editor: self._fit_annot_text_editor(e))
         editor.installEventFilter(self)
         self._annot_text = {"uid": uid, "anchor": QPointF(local), "editor": editor,
                             "existing": existing}
@@ -1121,8 +1138,8 @@ class Canvas(QGraphicsView):
         if editor_only is not None and state["editor"] is not editor_only:
             return
         self._annot_text = None
-        editor: QLineEdit = state["editor"]
-        text = editor.text().strip()
+        editor: QPlainTextEdit = state["editor"]
+        text = editor.toPlainText().strip()
         try:
             editor.removeEventFilter(self)
         except Exception:  # noqa: BLE001
@@ -1158,13 +1175,14 @@ class Canvas(QGraphicsView):
         if state is None:
             return
         self._annot_text = None
-        editor: QLineEdit = state["editor"]
+        editor: QPlainTextEdit = state["editor"]
         try:
             editor.removeEventFilter(self)
         except Exception:  # noqa: BLE001
             pass
         editor.hide()
         editor.deleteLater()
+        self.setFocus()
 
     def apply_annotations(self) -> str:
         """把待应用的标注叠加到 PDF 页面上方（原内容不动），之后可 Ctrl+Z 撤销。"""
@@ -1628,9 +1646,14 @@ class Canvas(QGraphicsView):
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if self._annot_text is not None and obj is self._annot_text.get("editor"):
-            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-                self._cancel_annot_text()
-                return True
+            if event.type() == QEvent.KeyPress:
+                if event.key() == Qt.Key_Escape:
+                    self._cancel_annot_text()
+                    return True
+                if (event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                        and bool(event.modifiers() & Qt.ControlModifier)):
+                    self._commit_annot_text(obj)
+                    return True
             if event.type() == QEvent.FocusOut:
                 QTimer.singleShot(0, lambda e=obj: self._commit_annot_text(e))
         if obj in self._form_widget_index and event.type() == QEvent.KeyPress:
