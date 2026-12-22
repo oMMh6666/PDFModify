@@ -1053,33 +1053,26 @@ class Canvas(QGraphicsView):
 
             for ann in anns:
                 old_rot = float(getattr(ann, "rotation", 0.0))
-                old_x1, old_y1 = ann.x1, ann.y1
+                if ann.shape == "text":
+                    # 文本局部框保持水平，页面转了 delta 后：中心映射到新位置、
+                    # 盒子自身只改朝向（+delta），局部框尺寸不变。
+                    box = ann.bbox()
+                    ncx, ncy = map_point(box.center().x(), box.center().y())
+                    ann.x1 = ncx - box.width() / 2.0
+                    ann.y1 = ncy - box.height() / 2.0
+                    ann.rotation = norm_angle(old_rot + delta)
+                    changed = True
+                    continue
                 if ann.shape in ("rect", "ellipse"):
                     ax, ay = map_point(ann.x1, ann.y1)
                     bx, by = map_point(ann.x2, ann.y2)
                     ann.x1, ann.y1 = min(ax, bx), min(ay, by)
                     ann.x2, ann.y2 = max(ax, bx), max(ay, by)
                 else:
-                    ax, ay = map_point(old_x1, old_y1)
-                    ann.x1, ann.y1 = ax, ay
-                    if ann.shape == "arrow":
-                        ann.x2, ann.y2 = map_point(ann.x2, ann.y2)
-                    elif ann.shape == "text" and ann.text:
-                        # 文本锚点映射后，按旧近似框中心偏移保持旋转中心一致
-                        # （中心必须用旋转前的旧坐标算，再映射一次；不能对已映射的锚点再映射）
-                        size = ann.text_font_size()
-                        lines = ann.text.splitlines() or [""]
-                        w = max(len(line) for line in lines) * size
-                        h = len(lines) * size * 1.3
-                        p = map_point(old_x1 + w / 2, old_y1 + h / 2)
-                        ann.x1 = p[0] - w / 2
-                        ann.y1 = p[1] - h / 2
-                if ann.shape == "text":
-                    # 文本始终以水平局部框绘制，只有它需要在页面旋转时同步转朝向；
-                    # 矩形/椭圆/箭头的坐标已经按页面旋转映射（已经转过），不能再叠角度
-                    ann.rotation = norm_angle(old_rot + delta)
-                else:
-                    ann.rotation = norm_angle(old_rot)
+                    ann.x1, ann.y1 = map_point(ann.x1, ann.y1)
+                    ann.x2, ann.y2 = map_point(ann.x2, ann.y2)
+                # 矩形/椭圆/箭头坐标已按页面旋转映射，不能再叠角度
+                ann.rotation = norm_angle(old_rot)
                 changed = True
         if changed:
             self._sync_annotations()
@@ -1184,10 +1177,17 @@ class Canvas(QGraphicsView):
         for ref in pending:
             specs: list[dict] = []
             for ann in list(self.annotations.get(ref.uid, [])):
+                rotation = float(ann.rotation)
+                if ann.shape == "text":
+                    # 画布显示坐标含用户旋转（ref.rotate），PDF 页面视觉坐标不含；
+                    # 文本是有向的，旋转角必须减去用户旋转角，导出的朝向和位置才对得上；
+                    # 矩形/椭圆/箭头按对称性/端点映射已自动一致，不能再减。
+                    rotation = norm_angle(rotation - float(ref.rotate % 360))
                 spec: dict = {"shape": ann.shape, "color": ann.color, "width": ann.width,
-                              "rotation": float(ann.rotation)}
+                              "rotation": rotation}
                 piv = ann.pivot()
-                spec["pivot"] = self._display_to_visual_point(ref, piv.x(), piv.y())
+                piv_v = self._display_to_visual_point(ref, piv.x(), piv.y())
+                spec["pivot"] = piv_v
                 if ann.shape in ("rect", "ellipse"):
                     x, y, w, h = self._display_to_visual(ref, ann.bbox())
                     spec["rect"] = (x, y, x + w, y + h)
@@ -1195,7 +1195,10 @@ class Canvas(QGraphicsView):
                     spec["p1"] = self._display_to_visual_point(ref, ann.x1, ann.y1)
                     spec["p2"] = self._display_to_visual_point(ref, ann.x2, ann.y2)
                 elif ann.shape == "text":
-                    spec["pos"] = self._display_to_visual_point(ref, ann.x1, ann.y1)
+                    # 文本在视觉坐标里的未旋转左上角锚点 = 视觉中心 - 半个文本盒
+                    # （不能直接映射显示坐标的 x1,y1：那个点还差一个自身旋转 θ 的偏移）
+                    spec["pos"] = (piv_v[0] + (ann.x1 - piv.x()),
+                                   piv_v[1] + (ann.y1 - piv.y()))
                     spec["text"] = ann.text
                 specs.append(spec)
             applied = self.model.apply_annotations(ref, specs)

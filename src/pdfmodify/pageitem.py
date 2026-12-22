@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
                            QPainterPathStroker, QPen, QPixmap, QPolygonF, QTransform)
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QGraphicsRectItem
+from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsObject, QGraphicsRectItem
 
 PAGE_BG = QColor("#FFFFFF")
 PLACEHOLDER_BG = QColor("#3A3D42")
@@ -63,6 +63,33 @@ def norm_angle(deg: float) -> float:
     return float(deg) % 360.0
 
 
+def annotation_font(font_size: float) -> QFont:
+    """标注文本在画布上的字体。
+
+    页面图元坐标是 pt（1 场景单位 = 1 PDF pt），而 QFont 的 pointSizeF 会按
+    屏幕逻辑 DPI（通常 96）放大 4/3；这里必须用 pixelSize，画布字号才和导出
+    PDF 的 fontsize 一致，也不会出现选区/旋转中心比实际文字偏大的错位。
+    """
+    font = QFont("Microsoft YaHei")
+    font.setPixelSize(max(1, int(round(float(font_size)))))
+    return font
+
+
+def annotation_text_size(text: str, font_size: float) -> tuple[float, float]:
+    """文本标注在页面坐标里的实际内容框尺寸（画布绘制、选中框、旋转中心共用）。"""
+    lines = text.splitlines() or [""]
+    # PDF 叠加文字固定按 fontsize*(0.88 + 行号*1.22) 的基线、lineSpacing=1.22*fontsize
+    # 绘制；画布内容框与基线用同一口径，导出前后文字上下/行距才不会漂。
+    height = font_size * (1.14 + (len(lines) - 1) * 1.22)
+    if QApplication.instance() is not None:
+        metrics = QFontMetricsF(annotation_font(font_size))
+        width = max(metrics.horizontalAdvance(line) for line in lines)
+        return max(1.0, width), max(1.0, height)
+    # 无 GUI 的纯核心测试兜底（不创建 QFontMetrics）
+    return (max(1.0, max(len(line) for line in lines) * font_size),
+            max(1.0, height))
+
+
 @dataclass
 class Annotation:
     """一条待应用的标注（坐标 = 页面显示坐标 pt，含用户旋转）。"""
@@ -90,11 +117,9 @@ class Annotation:
             return QRectF(self.x1, self.y1, self.x2 - self.x1, self.y2 - self.y1).normalized()
         if self.shape == "arrow":
             return QRectF(QPointF(self.x1, self.y1), QPointF(self.x2, self.y2)).normalized()
-        # text 的实际边界由图元按字体量；这里给一个近似框，供移动/选中/旋转中心判断
-        size = self.text_font_size()
-        lines = self.text.splitlines() or [""]
-        width = max(len(line) for line in lines) * size
-        return QRectF(self.x1, self.y1, max(size, width), max(size, len(lines) * size * 1.3))
+        # text 的实际边界按字体量；画布与导出共用这个框的中心作为旋转中心
+        width, height = annotation_text_size(self.text, self.text_font_size())
+        return QRectF(self.x1, self.y1, width, height)
 
     def pivot(self) -> QPointF:
         """旋转中心：图形外接框中心（文本用近似框，画布与 PDF 共用同一口径）。"""
@@ -156,22 +181,14 @@ class AnnotationItem(QGraphicsObject):
         return max(0.05, float(getattr(self.canvas, "zoom", 1.0)))
 
     def _font(self) -> QFont:
-        font = QFont("Microsoft YaHei")
-        font.setPointSizeF(self.ann.text_font_size())
-        return font
+        return annotation_font(self.ann.text_font_size())
 
     def content_rect(self) -> QRectF:
         ann = self.ann
-        if ann.shape in ("rect", "ellipse"):
+        if ann.shape in ("rect", "ellipse", "arrow"):
             return ann.bbox()
-        if ann.shape == "arrow":
-            return ann.bbox()
-        font = self._font()
-        metrics = QFontMetricsF(font)
-        lines = ann.text.splitlines() or [""]
-        width = max(metrics.horizontalAdvance(line) for line in lines)
-        height = metrics.lineSpacing() * len(lines)
-        return QRectF(ann.x1, ann.y1, max(1.0, width), max(1.0, height))
+        width, height = annotation_text_size(ann.text, ann.text_font_size())
+        return QRectF(ann.x1, ann.y1, width, height)
 
     def map_local_to_page(self, pt: QPointF) -> QPointF:
         """把一个未旋转的本地坐标点按当前旋转角映射到页面显示坐标。"""
@@ -316,8 +333,12 @@ class AnnotationItem(QGraphicsObject):
             painter.setFont(font)
             painter.setPen(QPen(color))
             painter.setBrush(Qt.NoBrush)
-            rect = self.content_rect()
-            painter.drawText(rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip, ann.text)
+            # 与 pdfcore 的逐行基线 (y + fontsize*(0.88 + i*1.22)) 对齐：
+            # 用 QRectF + AlignTop 时 Qt 按字体 lineSpacing 放基线，导出后会上下偏 2~3pt，
+            # 旋转后再放大成明显错位；逐行 drawText(QPointF) 本身就按基线绘制。
+            fs = ann.text_font_size()
+            for i, line in enumerate(ann.text.splitlines() or [ann.text]):
+                painter.drawText(QPointF(ann.x1, ann.y1 + fs * (0.88 + i * 1.22)), line)
 
         if self.selected:
             zoom = self._zoom()

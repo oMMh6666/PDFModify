@@ -846,7 +846,16 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     op.insert_text((max(page_rect.x0 + 1, x), baseline), line, **kwargs)
 
         if applied:
-            page.show_pdf_page(page_rect, overlay, 0, overlay=True, keep_proportion=False)
+            # 目标页可能带固有 /Rotate（扫描件常见 90/270/180）。show_pdf_page 的 rect
+            # 在未旋转页面坐标里生效，之后整页 /Rotate 会再转一次；如果直接传 page.rect
+            # 并把视觉坐标的叠加页贴上去，标注会被多转一次 → 全部错位。
+            # 正确做法：贴到「反旋转后的页面矩形」，同时用 rotate=page.rotation 把
+            # 叠加页（视觉坐标）先转回未旋转内容坐标，再由页面 /Rotate 转回视觉，
+            # 这样矩形/椭圆/箭头/文本的落点都与画布完全一致。
+            target_rect = fitz.Rect(page_rect * page.derotation_matrix)
+            target_rect.normalize()
+            page.show_pdf_page(target_rect, overlay, 0, overlay=True,
+                               keep_proportion=False, rotate=int(page.rotation) % 360)
     except Exception as exc:  # noqa: BLE001
         raise PdfError(f"叠加标注失败：{exc}") from exc
     finally:
