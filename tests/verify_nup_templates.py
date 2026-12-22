@@ -176,12 +176,12 @@ def main() -> int:
     bar = win.findChildren(QToolBar)[0]
     buttons = [bar.widgetForAction(a) for a in bar.actions() if bar.widgetForAction(a) is not None]
     widths = [b.width() for b in buttons if b.width() > 20]
-    check("图标按钮宽度 ≤ 48px（原来 41 但文字按钮更宽）", min(widths) <= 48, f"min={min(widths)}")
+    check("图标+下方文字按钮宽度 ≤ 60px（工具栏收窄后仍紧凑）", min(widths) <= 60, f"min={min(widths)}")
     gaps = []
     for a, b in zip(buttons, buttons[1:]):
         gaps.append(b.x() - (a.x() + a.width()))
     inner = [g for g in gaps if g >= 0]
-    check("相邻按钮空隙 ≤ 10px（原来 4px spacing + 10px padding = 24px）",
+    check("相邻按钮空隙 ≤ 10px（图标在下文字模式间距收紧）",
           max(inner) <= 10, f"max={max(inner)}, 全部={inner}")
     win.grab().save(os.path.join(SHOTS, "V2_toolbar_offscreen.png"))
     win.close()

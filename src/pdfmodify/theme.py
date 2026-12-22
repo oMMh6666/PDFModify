@@ -97,13 +97,13 @@ def stylesheet(theme: str) -> str:
         background: {c['panel_alt']};
         border: none;
         border-bottom: 1px solid {c['border']};
-        spacing: 2px;
-        padding: 4px 6px;
+        spacing: 0px;
+        padding: 2px 4px;
     }}
     QToolBar::separator {{
         background: {c['border']};
         width: 1px;
-        margin: 3px 4px;
+        margin: 3px 2px;
     }}
     QToolButton, QPushButton {{
         background: transparent;
@@ -112,9 +112,10 @@ def stylesheet(theme: str) -> str:
         padding: 5px 10px;
         color: {c['text']};
     }}
-    /* 仅工具栏：图标之间的空白收窄，按钮本身还是够大好点 */
+    /* 工具栏：图标在上、短文字在下，按钮收窄；各 DPI 缩放下 100%~200% 都能一行排下 */
     QToolBar QToolButton {{
-        padding: 3px 6px;
+        padding: 2px 1px;
+        font-size: 12px;
     }}
     QToolButton:hover, QPushButton:hover {{
         background: {c['panel']};

@@ -479,6 +479,21 @@ def ui_tests() -> None:
     for tb in win.findChildren(QToolBar):
         toolbar_actions += list(tb.actions())
     check("工具栏里有「填写表单」和「标记密文」", win.act_form in toolbar_actions and win.act_redact in toolbar_actions)
+    tbar = win.findChild(QToolBar)
+    tbtns = [tbar.widgetForAction(a) for a in tbar.actions() if not a.isSeparator()]
+    tbtns = [b for b in tbtns if b is not None]
+    want_labels = ("打开", "保存", "打印", "查找", "删除", "提取", "拼版", "拆页", "填表",
+                   "涂黑", "左转", "右转", "缩小", "放大", "适合")
+    check("工具栏 15 个按钮均为图标上方 + 文字在下方，短文字齐全且顺序正确",
+          tuple(b.text() for b in tbtns) == want_labels
+          and all(b.toolButtonStyle() == Qt.ToolButtonTextUnderIcon for b in tbtns)
+          and tbar.toolButtonStyle() == Qt.ToolButtonTextUnderIcon,
+          f"texts={[b.text() for b in tbtns]}")
+    check("工具栏短文字不改菜单里的完整名称",
+          win.act_save.text() == "保存/导出" and win.act_split.text() == "拆分页面"
+          and win.act_form.text() == "填写表单" and win.act_redact.text() == "标记密文(涂黑)"
+          and win.act_fit_page.text() == "适合整页",
+          f"{win.act_save.text()} / {win.act_split.text()} / {win.act_form.text()} / {win.act_redact.text()} / {win.act_fit_page.text()}")
     edit_texts = []
     for menu in win.findChildren(QMenu):
         texts = [a.text() for a in menu.actions()]

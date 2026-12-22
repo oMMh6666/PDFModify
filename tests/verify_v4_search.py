@@ -347,9 +347,9 @@ def test_ui() -> None:
     check("查找图标与缩放图标不是同一张（放大镜里无 +/-）", icon_img != zoom_img)
     toolbar = win.findChild(QToolBar)
     btn_find = toolbar.widgetForAction(win.act_find)
-    check("工具栏上有查找按钮（图标+文字）",
+    check("工具栏上有查找按钮（图标在上 + 文字在下）",
           btn_find is not None and btn_find.text() == "查找"
-          and btn_find.toolButtonStyle() == Qt.ToolButtonTextBesideIcon
+          and btn_find.toolButtonStyle() == Qt.ToolButtonTextUnderIcon
           and not btn_find.icon().isNull(),
           "" if btn_find is None else f"{btn_find.text()} style={btn_find.toolButtonStyle()}")
     check("查找按钮提示里写有快捷键 Ctrl+F",

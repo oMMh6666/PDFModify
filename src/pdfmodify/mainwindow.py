@@ -421,17 +421,26 @@ class MainWindow(QMainWindow):
         for act, name in self._icon_map.items():
             act.setIcon(make_icon(name, self.theme_name))
 
+    # 工具栏按钮上显示在图标下方的短文字（菜单里仍保留完整名称）
+    TOOLBAR_LABELS = (
+        ("act_open", "打开"), ("act_save", "保存"), ("act_print", "打印"),
+        ("act_find", "查找"), ("act_delete", "删除"), ("act_extract", "提取"),
+        ("act_nup", "拼版"), ("act_split", "拆页"), ("act_form", "填表"),
+        ("act_redact", "涂黑"), ("act_rot_left", "左转"), ("act_rot_right", "右转"),
+        ("act_zoom_out", "缩小"), ("act_zoom_in", "放大"), ("act_fit_page", "适合"),
+    )
+
     def _build_toolbar(self) -> None:
-        # 工具栏按钮文字比菜单短一点（QAction.iconText 只影响按钮，菜单仍是全名）：
-        # 新增「填写表单」后 1360 宽窗口下也能全部带文字显示，不至于整条收成纯图标
-        for act, short in ((self.act_save, "保存"), (self.act_extract, "提取"),
-                           (self.act_split, "拆分"), (self.act_redact, "标记密文")):
+        # 图标下方带短文字说明（QAction.iconText 只影响按钮，菜单仍是全名）。
+        # 所有按钮统一走 ToolButtonTextUnderIcon，各 DPI 缩放下保持“图标在上、文字在下”。
+        for attr, short in self.TOOLBAR_LABELS:
+            act = getattr(self, attr)
             act.setIconText(short)
         bar = QToolBar("主工具栏", self)
         self.toolbar = bar
         bar.setMovable(False)
         bar.setIconSize(QSize(24, 24))
-        bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         self.addToolBar(bar)
 
         bar.addAction(self.act_open)
@@ -440,7 +449,7 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         # 撤销/重做只留在"编辑"菜单和快捷键里：放工具栏上最容易被误点，
         # 而且日常用得少，按用户要求不占工具栏位置。
-        bar.addAction(self.act_find)       # 查找：放大镜图标 + 文字，编辑菜单里同样有
+        bar.addAction(self.act_find)
         bar.addAction(self.act_delete)
         bar.addSeparator()
         bar.addAction(self.act_extract)
@@ -456,15 +465,10 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_zoom_in)
         bar.addAction(self.act_fit_page)
 
-        # 图标本身就够清楚的按钮只用图标，省横向空间
-        self._toolbar_icon_only_actions = (self.act_rot_left, self.act_rot_right, self.act_delete,
-                                           self.act_zoom_in, self.act_zoom_out, self.act_fit_page)
-        for act in self._toolbar_icon_only_actions:
-            button = bar.widgetForAction(act)
-            if button is not None:
-                button.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        # 窗口变窄 / 高 DPI 缩放下逻辑像素变少时，自动把带文字的按钮收成纯图标，
-        # 避免常用按钮被挤进工具栏末尾的 » 溢出菜单（提示里都有名称和快捷键）。
+        # 兼容旧字段；现在没有单独强制纯图标的按钮，全部是图标+下方文字。
+        self._toolbar_icon_only_actions = ()
+        # 窗口被拖到极窄（低于最小常用宽度）时才退回纯图标避免 » 溢出；
+        # 常见 100%~200% 缩放下（逻辑宽 ≥ 960）都能完整显示图标+文字。
         bar.installEventFilter(self)
         self._schedule_toolbar_layout()
 
@@ -475,7 +479,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._update_toolbar_layout)
 
     def _update_toolbar_layout(self) -> None:
-        """按工具栏当前宽度在「图标+文字」和「纯图标」之间自适应。"""
+        """按工具栏当前宽度适配：优先“图标+下方文字”，极窄时才暂时收成纯图标。"""
         self._toolbar_layout_pending = False
         bar = self.toolbar
         if bar is None or self._toolbar_busy:
@@ -485,12 +489,8 @@ class MainWindow(QMainWindow):
             return
         self._toolbar_busy = True
         try:
-            # 先按完整文字模式量一次需要多宽
-            bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            for act in self._toolbar_icon_only_actions:
-                button = bar.widgetForAction(act)
-                if button is not None:
-                    button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            # 先按完整“图标+下方文字”模式量一次需要多宽
+            bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             compact = bar.sizeHint().width() > width
             if compact:
                 bar.setToolButtonStyle(Qt.ToolButtonIconOnly)

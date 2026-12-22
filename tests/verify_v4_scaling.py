@@ -4,8 +4,8 @@
   100% -> 逻辑 1920x1032（可用区，下同）    125% -> 1536x826
   150% -> 1280x688                          175% -> 1097x590
   200% ->  960x516
-逐个检查：主窗口不超出屏幕可用区、工具栏自动收成纯图标后面板按钮不被挤进 » 菜单、
-搜索条/标密条/状态栏控件不裁切不重叠、拼版/拆分/保存/密码对话框放得下且底部按钮始终可见。
+逐个检查：主窗口不超出屏幕可用区、工具栏在 100%~200% 缩放下都显示「图标+下方短文字」
+且所有按钮不被挤进 » 菜单、搜索条/标密条/状态栏控件不裁切不重叠、拼版/拆分/保存/密码对话框放得下且底部按钮始终可见。
 
 运行：.venv\\Scripts\\python.exe tests\\verify_v4_scaling.py
 """
@@ -91,18 +91,20 @@ def _child(factor: str) -> int:
               and (w := toolbar.widgetForAction(a)) is not None and not w.isVisible()]
     check("工具栏所有按钮都直接可见（无内容被挤进 » 溢出）",
           not hidden and not (ext and ext.isVisible() and hidden), f"hidden={hidden}")
+    expect_labels = ("打开", "保存", "打印", "查找", "删除", "提取", "拼版", "拆页", "填表",
+                     "涂黑", "左转", "右转", "缩小", "放大", "适合")
+    bar_btns = [toolbar.widgetForAction(a) for a in toolbar.actions() if not a.isSeparator()]
+    bar_btns = [b for b in bar_btns if b is not None]
+    check("工具栏 15 个按钮都是「图标在上 + 文字在下」且短文字正确",
+          not win._toolbar_compact and len(bar_btns) == 15
+          and all(b.toolButtonStyle() == Qt.ToolButtonTextUnderIcon for b in bar_btns)
+          and tuple(b.text() for b in bar_btns) == expect_labels,
+          f"compact={win._toolbar_compact} texts={[b.text() for b in bar_btns]}")
     check("「查找」按钮始终显示且可用",
           btn_find is not None and btn_find.isVisible() and btn_find.isEnabled()
           and not btn_find.icon().isNull())
-    expect_compact = toolbar.width() < 1120
-    check("窄宽度自动收成纯图标 / 宽宽度保留图标+文字",
-          win._toolbar_compact == expect_compact,
-          f"width={toolbar.width()} compact={win._toolbar_compact} expect={expect_compact}")
-    if expect_compact:
-        check("纯图标模式下工具栏按钮仍有名称提示（查找含 Ctrl+F）",
-              "Ctrl+F" in btn_find.toolTip() and btn_find.text() == "查找")
-    else:
-        check("宽屏下工具栏按钮为图标+文字", btn_find.toolButtonStyle() == Qt.ToolButtonTextBesideIcon)
+    check("工具栏按钮仍有名称提示（查找含 Ctrl+F）",
+          "Ctrl+F" in btn_find.toolTip() and btn_find.text() == "查找")
     check("编辑菜单里的「查找」仍在且带快捷键/图标",
           any(m.title() == "编辑" and win.act_find in m.actions() for m in win.findChildren(QMenu))
           and win.act_find.shortcut().toString() == "Ctrl+F"
@@ -155,23 +157,35 @@ def _child(factor: str) -> int:
     win._set_redact_mode(False)
     pump(150)
 
-    # 自适应：手动缩窄 → 纯图标且不溢出；再拉宽 → 恢复图标+文字（宽度允许时）
+    # 自适应：缩窄到 900 仍保留图标+下方文字；极窄（700）时才退回纯图标避免 » 溢出；再拉宽恢复
     win.resize(900, 560)
     pump(300)
     ext2 = toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
     hidden2 = [a.text() for a in toolbar.actions()
                if not a.isSeparator() and a.isVisible()
                and (w := toolbar.widgetForAction(a)) is not None and not w.isVisible()]
-    check("手动缩窄到 900 → 自动切纯图标，无按钮被隐藏",
-          win._toolbar_compact and btn_find.isVisible() and not hidden2
+    check("缩窄到 900 → 仍是图标+下方文字，无按钮被隐藏/挤进 »",
+          not win._toolbar_compact and btn_find.toolButtonStyle() == Qt.ToolButtonTextUnderIcon
+          and btn_find.isVisible() and not hidden2
           and not (ext2 and ext2.isVisible() and hidden2),
-          f"compact={win._toolbar_compact} hidden={hidden2}")
+          f"compact={win._toolbar_compact} style={btn_find.toolButtonStyle()} hidden={hidden2}")
+    win.resize(700, 560)
+    pump(300)
+    ext3 = toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
+    hidden3 = [a.text() for a in toolbar.actions()
+               if not a.isSeparator() and a.isVisible()
+               and (w := toolbar.widgetForAction(a)) is not None and not w.isVisible()]
+    check("尽量缩窄到 700（受最小宽度限制）→ 仍保留图标+下方文字，无按钮被隐藏/挤进 »",
+          btn_find.toolButtonStyle() == Qt.ToolButtonTextUnderIcon
+          and btn_find.isVisible() and not hidden3
+          and not (ext3 and ext3.isVisible() and hidden3),
+          f"win_w={win.width()} compact={win._toolbar_compact} style={btn_find.toolButtonStyle()} hidden={hidden3}")
     if avail.width() >= 1120:
         big_w = min(1360, avail.width())
         win.resize(big_w, win.height())
         pump(300)
-        check(f"再拉宽到 {big_w} → 自动恢复图标+文字",
-              not win._toolbar_compact and btn_find.toolButtonStyle() == Qt.ToolButtonTextBesideIcon)
+        check(f"再拉宽到 {big_w} → 恢复图标+下方文字",
+              not win._toolbar_compact and btn_find.toolButtonStyle() == Qt.ToolButtonTextUnderIcon)
     win.close()
     pump(100)
 
