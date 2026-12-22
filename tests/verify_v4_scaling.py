@@ -91,7 +91,7 @@ def _child(factor: str) -> int:
               and (w := toolbar.widgetForAction(a)) is not None and not w.isVisible()]
     check("工具栏所有按钮都直接可见（无内容被挤进 » 溢出）",
           not hidden and not (ext and ext.isVisible() and hidden), f"hidden={hidden}")
-    expect_labels = ("打开", "保存", "打印", "查找", "删除", "提取", "拼版", "拆页", "填表",
+    expect_labels = ("打开", "保存", "打印", "查找", "删页", "提取", "拼版", "拆页", "填表",
                      "涂黑", "左转", "右转", "缩小", "放大", "适合")
     bar_btns = [toolbar.widgetForAction(a) for a in toolbar.actions() if not a.isSeparator()]
     bar_btns = [b for b in bar_btns if b is not None]

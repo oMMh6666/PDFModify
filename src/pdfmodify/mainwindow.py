@@ -424,7 +424,7 @@ class MainWindow(QMainWindow):
     # 工具栏按钮上显示在图标下方的短文字（菜单里仍保留完整名称）
     TOOLBAR_LABELS = (
         ("act_open", "打开"), ("act_save", "保存"), ("act_print", "打印"),
-        ("act_find", "查找"), ("act_delete", "删除"), ("act_extract", "提取"),
+        ("act_find", "查找"), ("act_delete", "删页"), ("act_extract", "提取"),
         ("act_nup", "拼版"), ("act_split", "拆页"), ("act_form", "填表"),
         ("act_redact", "涂黑"), ("act_rot_left", "左转"), ("act_rot_right", "右转"),
         ("act_zoom_out", "缩小"), ("act_zoom_in", "放大"), ("act_fit_page", "适合"),
@@ -447,11 +447,13 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_save)
         bar.addAction(self.act_print)
         bar.addSeparator()
+        # 查找单独一栏
+        bar.addAction(self.act_find)
+        bar.addSeparator()
         # 撤销/重做只留在"编辑"菜单和快捷键里：放工具栏上最容易被误点，
         # 而且日常用得少，按用户要求不占工具栏位置。
-        bar.addAction(self.act_find)
+        # 删页放到提取前，和提取/拼版/拆页/填表/涂黑同一栏
         bar.addAction(self.act_delete)
-        bar.addSeparator()
         bar.addAction(self.act_extract)
         bar.addAction(self.act_nup)
         bar.addAction(self.act_split)

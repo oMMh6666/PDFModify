@@ -68,7 +68,7 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
 ![填写表单-浅色](docs/img/v5-form-light.png)
 
-工具栏每个按钮都是**图标在上、短文字在下**：打开 保存 打印 查找 删除 提取 拼版 拆页 填表 涂黑 左转 右转 缩小 放大 适合；菜单里仍保留完整名称，100%~200% 显示缩放下都完整显示在一行。
+工具栏每个按钮都是**图标在上、短文字在下**，分组之间用竖线隔开：`打开 保存 打印`｜`查找`｜`删页 提取 拼版 拆页 填表 涂黑`｜`左转 右转`｜`缩小 放大 适合`；菜单里仍保留完整名称，100%~200% 显示缩放下都完整显示在一行。
 
 ## 功能
 
@@ -94,7 +94,7 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
 Windows 10 / 11，免安装：
 
-1. 到 [Releases](../../releases) 下载最新的 `PDFModify-5.1.0-win64.zip`（单文件版约 51MB）；
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify-5.1.1-win64.zip`（单文件版约 51MB）；
 2. 解压到任意目录，双击 `PDFModify.exe`（单文件版首次启动会自解压到 `%TEMP%`，约 2~4 秒，之后快很多）；
 3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
 
@@ -156,7 +156,7 @@ delivery\PDFModify\PDFModify.exe --smoke
 .\.venv\Scripts\python.exe tests\verify_v4_search.py         # 查找 Ctrl+F 167 项（v4：编辑菜单/工具栏按钮/放大镜图标/快捷键、文本检测/纯图片提示/高亮/上下条定位并只勾命中页/全局 Esc/命令行启动/旋转与涂黑联动）
 .\.venv\Scripts\python.exe tests\verify_v4_undo_root.py      # 撤销根 47 项（v4：首次打开不入撤销栈、撤销停在刚打开时、追加可撤销、关/换文档后新根）
 .\.venv\Scripts\python.exe tests\verify_v4_scaling.py       # 界面缩放 153 项（v4，真实桌面 QT_SCALE_FACTOR 100%~200% 五档：窗口/工具栏自适应/搜索条/标密条/状态栏/对话框不出屏）
-.\.venv\Scripts\python.exe tests\verify_v5_form.py           # 填写表单 121 项（v5：18 个控件识别/中文与多行回填/嵌入子集字体/渲染墨迹/二次改新字/导出保留控件/撤销重做/带表单涂黑撤销/合计自动计算与导出保留脚本/界面内联输入与实时合计/不透明白底输入框/工具栏图标下方短文字/复选框点选/Enter·Tab 跳转/Esc/还原/应用/保存自动应用/双击含表单页进入填写且不进涂黑/普通 PDF 双击无动作/涂黑仅从工具栏菜单进入）
+.\.venv\Scripts\python.exe tests\verify_v5_form.py           # 填写表单 122 项（v5：18 个控件识别/中文与多行回填/嵌入子集字体/渲染墨迹/二次改新字/导出保留控件/撤销重做/带表单涂黑撤销/合计自动计算与导出保留脚本/界面内联输入与实时合计/不透明白底输入框/工具栏图标下方短文字与分组/复选框点选/Enter·Tab 跳转/Esc/还原/应用/保存自动应用/双击含表单页进入填写且不进涂黑/普通 PDF 双击无动作/涂黑仅从工具栏菜单进入）
 .\.venv\Scripts\python.exe tests\shot_v4_search.py           # 搜索界面截图（真实桌面）
 .\.venv\Scripts\python.exe tests\shot_v5_form.py             # 填写表单界面截图（真实桌面）
 ```
