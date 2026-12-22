@@ -3,7 +3,8 @@
 交互：
 - Ctrl+滚轮 缩放（以鼠标位置为锚点），普通滚轮滚屏，中键拖动平移
 - 点击页面选中；Ctrl 点击加选/减选；Shift 点击范围选择；空白处拖动橡皮筋框选
-- 缩放到能同时看到多页时，每页**上方页外**的空白带里出现勾选框（勾选=选中）
+- 缩放到能同时看到多页时，每页**上方页外**的空白带里出现勾选框（勾选=选中），
+  勾选框右侧显示该页页码「第 N 页」
 - 拖动选中页到别处：页与页之间出现灰色竖线表示落点
 - 标密模式只从工具栏按钮 / 编辑菜单（或 Ctrl+B）进入，双击页面不会进入涂黑；
   含可填表单的文档在浏览模式下双击页面可直接进入填写模式（V5）
@@ -17,8 +18,8 @@ import time
 from typing import Iterable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QPainter, QPen, QPixmap, QPolygonF,
-                           QTransform)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPen,
+                           QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import (QFrame, QGraphicsProxyWidget, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsView, QLineEdit, QPlainTextEdit)
 
@@ -1756,6 +1757,25 @@ class Canvas(QGraphicsView):
         size = 18
         return QRect(page_view_rect.left() + 2, page_view_rect.top() - size - 3, size, size)
 
+    def page_label(self, index: int) -> str:
+        """页面顶部勾选框右侧显示的页码文案（按当前页面顺序 0 起）。"""
+        return f"第 {index + 1} 页"
+
+    def _page_label_font(self) -> QFont:
+        font = QFont()
+        font.setPointSizeF(9.5)
+        font.setWeight(QFont.DemiBold)
+        return font
+
+    def _page_label_rect_for(self, page_view_rect: QRect, index: int) -> QRectF:
+        """页码文字矩形：紧挨在勾选框右侧，垂直与勾选框居中对齐（视口像素坐标）。"""
+        box = self._checkbox_rect_for(page_view_rect)
+        metrics = QFontMetricsF(self._page_label_font())
+        text = self.page_label(index)
+        width = metrics.horizontalAdvance(text) + 1.0
+        height = metrics.height()
+        return QRectF(box.right() + 8.0, box.center().y() - height / 2.0, width, height)
+
     def _checkbox_at(self, view_pos: QPoint) -> str | None:
         if not self._show_checkboxes():
             return None
@@ -2525,7 +2545,8 @@ class Canvas(QGraphicsView):
 
         if self._show_checkboxes():
             vp = self.viewport().rect()
-            for ref in self.model.pages:
+            page_label_font = self._page_label_font()
+            for index, ref in enumerate(self.model.pages):
                 item = self.items.get(ref.uid)
                 if item is None:
                     continue
@@ -2556,6 +2577,15 @@ class Canvas(QGraphicsView):
                         QPointF(x + w * 0.44, y + h * 0.72),
                         QPointF(x + w * 0.78, y + h * 0.30),
                     ])
+                # 勾选框右侧的页码：选中/悬停时用强调色，其余用正文色；固定屏幕像素大小，不随缩放变形
+                label_rect = self._page_label_rect_for(view_rect, index)
+                painter.save()
+                painter.setFont(page_label_font)
+                painter.setPen(QPen(self.indicator_color() if (selected or hovered)
+                                    else self.empty_title()))
+                painter.drawText(label_rect, Qt.AlignLeft | Qt.AlignVCenter,
+                                 self.page_label(index))
+                painter.restore()
 
         if self._band is not None:
             painter.setPen(QPen(ACCENT, 1.0, Qt.DashLine))
