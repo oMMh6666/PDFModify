@@ -6,6 +6,7 @@ PyMuPDF/MuPDF：渲染、真涂黑、导出、拼版、AES-256 加密。
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import time
@@ -165,15 +166,31 @@ def run(report_path: str) -> int:
         adoc = pdfcore.open_document(plain)
         before_text = adoc[0].get_text()
         acount = pdfcore.apply_page_annotations(adoc, 0, [
-            {"shape": "rect", "rect": (30, 30, 200, 90), "color": "#E53935", "width": 3.0},
-            {"shape": "ellipse", "rect": (220, 30, 360, 90), "color": "#1E88E5", "width": 3.0},
-            {"shape": "arrow", "p1": (30, 120), "p2": (180, 150), "color": "#43A047", "width": 3.0},
-            {"shape": "text", "pos": (30, 190), "text": "标注测试", "color": "#E53935", "width": 3.0},
+            {"shape": "rect", "rect": (30, 30, 200, 90), "color": "#E53935", "width": 3.0,
+             "rotation": 15, "pivot": (115, 60)},
+            {"shape": "ellipse", "rect": (220, 30, 360, 90), "color": "#1E88E5", "width": 3.0,
+             "rotation": 20, "pivot": (290, 60)},
+            {"shape": "arrow", "p1": (30, 120), "p2": (180, 150), "color": "#43A047", "width": 3.0,
+             "rotation": 20, "pivot": (105, 135)},
+            {"shape": "text", "pos": (30, 190), "text": "标注测试", "color": "#E53935", "width": 3.0,
+             "rotation": 30, "pivot": (54, 197.8)},
         ])
         after_text = adoc[0].get_text()
         check("标注：4 种形状叠加到页面上方", acount == 4, f"count={acount}")
         check("标注：原 PDF 文字保留", "KEEP-THIS-LINE" in after_text
               and all(line in after_text for line in before_text.splitlines() if line.strip()))
+        arot_ok = False
+        arot_dir = None
+        for blk in adoc[0].get_text("dict").get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                txt = "".join(sp.get("text", "") for sp in ln.get("spans", []))
+                if "标注测试" in "".join(txt.split()):
+                    arot_dir = ln.get("dir", (1, 0))
+                    arot_ok = (abs(float(arot_dir[0]) - math.cos(math.radians(30))) < 0.03
+                               and abs(float(arot_dir[1]) - math.sin(math.radians(30))) < 0.03)
+        check("标注：旋转 30° 的文本导出朝向正确", arot_ok, f"dir={arot_dir}")
         apix = pdfcore.render_page_pixmap(adoc, 0, 800)
         red = 0
         for y in range(0, apix.height, 2):

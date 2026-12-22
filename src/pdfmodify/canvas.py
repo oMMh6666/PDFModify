@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (QFrame, QGraphicsProxyWidget, QGraphicsRectItem, 
 from . import pdfcore
 from .model import Model, PageRef
 from .pageitem import (MIN_ANNOT_PT, MIN_BOX_PT, Annotation, AnnotationItem, PageItem,
-                       RedactBox, arrow_geometry)
+                       RedactBox, arrow_geometry, norm_angle, rotate_xy)
 from .render import PixmapCache, bucket_for, render_ref, render_region
 
 BG = QColor("#17181A")
@@ -48,6 +48,8 @@ class Canvas(QGraphicsView):
     modeChanged = Signal(str)
     formChanged = Signal(int)          # 待应用的填写改动数（V5）
     annotationsChanged = Signal(int)   # 待应用的标注数（V5.2）
+    annotationSelected = Signal(object)  # 选中的标注图元（None = 取消选中），V5.3 编辑
+    annotationEdited = Signal()          # 选中标注的颜色/粗细/旋转/文字/几何被修改（V5.3）
     pageDoubleClicked = Signal(str)    # 浏览模式下双击页面（uid）；含表单的文档由主窗口进入填写模式
 
     def __init__(self, model: Model, parent=None) -> None:
@@ -106,6 +108,7 @@ class Canvas(QGraphicsView):
         self.annot_width: float = 3.0
         self._annot_new: dict | None = None
         self._annot_drag: dict | None = None
+        self._annot_transform: dict | None = None
         self._annot_text: dict | None = None
         self._panning: QPoint | None = None
         self._indicator: QGraphicsRectItem | None = None
@@ -878,6 +881,7 @@ class Canvas(QGraphicsView):
                 pass
 
     def _sync_annotations(self) -> None:
+        removed_selected = False
         for uid, item in self.items.items():
             wanted = self.annotations.get(uid, []) if uid in self.items else []
             items = item.annotations
@@ -885,7 +889,13 @@ class Canvas(QGraphicsView):
                 ann_item = items.pop()
                 if ann_item is self.selected_annotation:
                     self.selected_annotation = None
-                self._scene.removeItem(ann_item)
+                    removed_selected = True
+                # 先脱离父页面再移出场景，最后 deleteLater：避免 Python 包装对象与父项
+                # 同时持有所有权导致撤销/删除时的二次释放崩溃
+                ann_item.setParentItem(None)
+                if ann_item.scene() is not None:
+                    ann_item.scene().removeItem(ann_item)
+                ann_item.deleteLater()
             for index, ann in enumerate(wanted):
                 if index < len(items):
                     items[index].set_annotation(ann)
@@ -894,16 +904,76 @@ class Canvas(QGraphicsView):
                     ann_item.setParentItem(item)
                     ann_item.setZValue(60)
                     items.append(ann_item)
+        if removed_selected:
+            self.annotationSelected.emit(None)
 
     def _select_annotation(self, ann_item: AnnotationItem | None) -> None:
-        if self.selected_annotation is not None and self.selected_annotation is not ann_item:
-            self.selected_annotation.set_selected(False)
+        previous = self.selected_annotation
+        if previous is not None and previous is not ann_item:
+            previous.set_selected(False)
         self.selected_annotation = ann_item
         if ann_item is not None:
             ann_item.set_selected(True)
         self.viewport().update()
+        if previous is not ann_item:
+            self.annotationSelected.emit(ann_item)
+
+    def clear_annotation_selection(self) -> None:
+        """取消当前选中的标注（属性编辑条随之收起），仍在标注模式里。"""
+        self._commit_annot_text()
+        self._select_annotation(None)
+
+    def update_selected_annotation(self, color: str | None = None, width: float | None = None,
+                                   rotation: float | None = None, text: str | None = None) -> bool:
+        """原地修改当前选中的标注（颜色 / 粗细 / 旋转角 / 文本内容），用于选中后的属性编辑。"""
+        ann_item = self.selected_annotation
+        if ann_item is None:
+            return False
+        ann = ann_item.annotation()
+        changed = False
+        if color:
+            q = QColor(str(color))
+            if q.isValid() and q.name().upper() != ann.color.upper():
+                ann.color = q.name().upper()
+                changed = True
+        if width is not None:
+            try:
+                w = max(0.5, min(20.0, round(float(width), 1)))
+            except (TypeError, ValueError):
+                w = None
+            if w is not None and abs(w - float(ann.width)) > 0.001:
+                ann.width = w
+                changed = True
+        if rotation is not None:
+            try:
+                r = norm_angle(float(rotation))
+            except (TypeError, ValueError):
+                r = None
+            if r is not None and abs(r - norm_angle(ann.rotation)) > 0.01:
+                ann.rotation = r
+                changed = True
+        if text is not None and ann.shape == "text":
+            value = str(text)
+            if value.strip() and value != ann.text:
+                ann.text = value
+                changed = True
+        if changed:
+            ann_item.set_annotation(ann)
+            self.viewport().update()
+            self.annotationEdited.emit()
+            self.annotationsChanged.emit(self.annotation_count())
+        return changed
+
+    def start_text_edit_for_selected(self) -> bool:
+        """打开选中文本标注的内嵌编辑框（预填原内容，修改的是同一条标注）。"""
+        ann_item = self.selected_annotation
+        if ann_item is None or ann_item.annotation().shape != "text":
+            return False
+        self._begin_annot_text(ann_item.page, QPointF(0.0, 0.0), existing=ann_item)
+        return True
 
     def delete_selected_annotation(self) -> bool:
+        self._annot_transform = None
         ann_item = self.selected_annotation
         if ann_item is None:
             return False
@@ -927,14 +997,17 @@ class Canvas(QGraphicsView):
         self._cancel_annot_text()
         self._annot_new = None
         self._annot_drag = None
+        self._annot_transform = None
         self.annotations.clear()
         self._select_annotation(None)
         self._sync_annotations()
         self.annotationsChanged.emit(0)
+        self.annotationEdited.emit()
         self.viewport().update()
 
     def undo_last_annotation(self) -> bool:
         """撤销最后一条还没应用的标注（Ctrl+Z 在标注模式下的第一优先）。"""
+        self._annot_transform = None
         for ref in reversed(self.model.pages):
             lst = self.annotations.get(ref.uid)
             if lst:
@@ -978,37 +1051,74 @@ class Canvas(QGraphicsView):
                 return y, w0 - x
 
             for ann in anns:
+                old_rot = float(getattr(ann, "rotation", 0.0))
+                old_x1, old_y1 = ann.x1, ann.y1
                 if ann.shape in ("rect", "ellipse"):
                     ax, ay = map_point(ann.x1, ann.y1)
                     bx, by = map_point(ann.x2, ann.y2)
                     ann.x1, ann.y1 = min(ax, bx), min(ay, by)
                     ann.x2, ann.y2 = max(ax, bx), max(ay, by)
                 else:
-                    ann.x1, ann.y1 = map_point(ann.x1, ann.y1)
+                    ax, ay = map_point(old_x1, old_y1)
+                    ann.x1, ann.y1 = ax, ay
                     if ann.shape == "arrow":
                         ann.x2, ann.y2 = map_point(ann.x2, ann.y2)
+                    elif ann.shape == "text" and ann.text:
+                        # 文本锚点映射后，按旧近似框中心偏移保持旋转中心一致
+                        # （中心必须用旋转前的旧坐标算，再映射一次；不能对已映射的锚点再映射）
+                        size = ann.text_font_size()
+                        lines = ann.text.splitlines() or [""]
+                        w = max(len(line) for line in lines) * size
+                        h = len(lines) * size * 1.3
+                        p = map_point(old_x1 + w / 2, old_y1 + h / 2)
+                        ann.x1 = p[0] - w / 2
+                        ann.y1 = p[1] - h / 2
+                if ann.shape == "text":
+                    # 文本始终以水平局部框绘制，只有它需要在页面旋转时同步转朝向；
+                    # 矩形/椭圆/箭头的坐标已经按页面旋转映射（已经转过），不能再叠角度
+                    ann.rotation = norm_angle(old_rot + delta)
+                else:
+                    ann.rotation = norm_angle(old_rot)
                 changed = True
         if changed:
             self._sync_annotations()
             self.viewport().update()
 
-    def _begin_annot_text(self, page: PageItem, local: QPointF) -> None:
-        """文本标注：在点击处弹出一个内嵌输入框，Enter 确认，Esc 取消。"""
+    def _begin_annot_text(self, page: PageItem, local: QPointF,
+                          existing: AnnotationItem | None = None) -> None:
+        """文本标注：在点击处弹出内嵌输入框，Enter 确认，Esc 取消。
+
+        existing 不为空时编辑这条已有文本（预填原内容、保留颜色/粗细/旋转），而不是新建。
+        """
         self._commit_annot_text()
-        vp = self.mapFromScene(page.mapToScene(local))
+        if existing is not None:
+            ann = existing.annotation()
+            anchor = existing.map_local_to_page(existing.content_rect().topLeft())
+            vp = self.mapFromScene(page.mapToScene(anchor))
+            color = QColor(ann.color).name()
+            text0 = ann.text
+            uid = existing.uid
+        else:
+            vp = self.mapFromScene(page.mapToScene(local))
+            color = QColor(self.annot_color).name()
+            text0 = ""
+            uid = page.ref.uid
         editor = QLineEdit(self.viewport())
-        color = QColor(self.annot_color).name()
         editor.setStyleSheet(
             f"QLineEdit {{ background-color: #FFFFFF; border: 1.5px solid {color};"
             f" border-radius: 3px; padding: 1px 4px; color: #111111; font-size: 14px; }}")
         editor.setPlaceholderText("输入标注文字，Enter 确认，Esc 取消")
-        editor.setMinimumWidth(190)
-        editor.move(max(2, vp.x()), max(2, vp.y() - 11))
+        editor.setText(text0)
+        editor.setMinimumWidth(200)
+        editor.move(max(2, int(vp.x())), max(2, int(vp.y()) - 11))
         editor.show()
         editor.setFocus(Qt.OtherFocusReason)
+        if existing is not None:
+            editor.selectAll()
         editor.returnPressed.connect(lambda e=editor: self._commit_annot_text(e))
         editor.installEventFilter(self)
-        self._annot_text = {"uid": page.ref.uid, "anchor": QPointF(local), "editor": editor}
+        self._annot_text = {"uid": uid, "anchor": QPointF(local), "editor": editor,
+                            "existing": existing}
 
     def _commit_annot_text(self, editor_only=None) -> None:
         state = self._annot_text
@@ -1025,11 +1135,26 @@ class Canvas(QGraphicsView):
             pass
         editor.hide()
         editor.deleteLater()
-        if text:
+        existing: AnnotationItem | None = state.get("existing")
+        if existing is not None:
+            # 编辑已有文本：非空才替换内容；清空等同取消，不删标注
+            item = self.items.get(existing.uid)
+            if text and item is not None and existing in item.annotations:
+                ann = existing.annotation()
+                if text != ann.text:
+                    ann.text = text
+                    existing.set_annotation(ann)
+                    self.viewport().update()
+                    self.annotationEdited.emit()
+                    self.annotationsChanged.emit(self.annotation_count())
+        elif text:
             ann = Annotation("text", self.annot_color, self.annot_width,
                              state["anchor"].x(), state["anchor"].y(), text=text)
             self.annotations.setdefault(state["uid"], []).append(ann)
             self._sync_annotations()
+            page_item = self.items.get(state["uid"])
+            if page_item is not None and page_item.annotations:
+                self._select_annotation(page_item.annotations[-1])
             self.annotationsChanged.emit(self.annotation_count())
         self.viewport().update()
         self.setFocus()
@@ -1058,7 +1183,10 @@ class Canvas(QGraphicsView):
         for ref in pending:
             specs: list[dict] = []
             for ann in list(self.annotations.get(ref.uid, [])):
-                spec: dict = {"shape": ann.shape, "color": ann.color, "width": ann.width}
+                spec: dict = {"shape": ann.shape, "color": ann.color, "width": ann.width,
+                              "rotation": float(ann.rotation)}
+                piv = ann.pivot()
+                spec["pivot"] = self._display_to_visual_point(ref, piv.x(), piv.y())
                 if ann.shape in ("rect", "ellipse"):
                     x, y, w, h = self._display_to_visual(ref, ann.bbox())
                     spec["rect"] = (x, y, x + w, y + h)
@@ -1100,6 +1228,7 @@ class Canvas(QGraphicsView):
             self._cancel_annot_text()
             self._annot_new = None
             self._annot_drag = None
+            self._annot_transform = None
             self._select_annotation(None)
         self.mode = mode
         if mode == "redact":
@@ -1698,6 +1827,51 @@ class Canvas(QGraphicsView):
                 event.accept()
                 return
             scene_pos = self.mapToScene(pos)
+            # 先判当前选中标注的编辑手柄（旋转 / 缩放 / 箭头端点），再判整条标注
+            selected = self.selected_annotation
+            if selected is not None and selected.uid in self.items:
+                sel_page = self.items[selected.uid]
+                sel_local = sel_page.mapFromScene(scene_pos)
+                handle = selected.hit_handle(sel_local, self.zoom)
+                if handle:
+                    ann = selected.annotation()
+                    page = sel_page
+                    if handle == "rotate":
+                        origin = ann.clone()
+                        piv = origin.pivot()
+                        start = math.degrees(math.atan2(sel_local.y() - piv.y(),
+                                                       sel_local.x() - piv.x()))
+                        self._annot_transform = {
+                            "kind": "rotate", "item": selected, "ann": ann,
+                            "origin": origin, "pivot": QPointF(piv), "start_angle": start,
+                            "page": sel_page,
+                        }
+                    elif handle in ("p1", "p2"):
+                        origin = ann.clone()
+                        piv = origin.pivot()
+                        x1, y1 = rotate_xy(origin.x1, origin.y1, piv.x(), piv.y(),
+                                           origin.rotation)
+                        x2, y2 = rotate_xy(origin.x2, origin.y2, piv.x(), piv.y(),
+                                           origin.rotation)
+                        # 拖箭头端点时把当前旋转角烘焙进两端点（视觉不变），之后按端点坐标直接编辑
+                        ann.rotation = 0.0
+                        ann.x1, ann.y1, ann.x2, ann.y2 = x1, y1, x2, y2
+                        selected.set_annotation(ann)
+                        self._annot_transform = {
+                            "kind": "resize_arrow", "item": selected, "ann": ann,
+                            "origin": ann.clone(), "handle": handle, "page": sel_page,
+                        }
+                        self.annotationEdited.emit()
+                        self.annotationsChanged.emit(self.annotation_count())
+                    else:
+                        origin = ann.clone()
+                        self._annot_transform = {
+                            "kind": "resize_rect", "item": selected, "ann": ann,
+                            "origin": origin, "handle": handle, "page": sel_page,
+                        }
+                    self.viewport().update()
+                    event.accept()
+                    return
             hit_ann = item if isinstance(item, AnnotationItem) else None
             if hit_ann is None:
                 for candidate in self.scene().items(scene_pos):
@@ -1800,6 +1974,68 @@ class Canvas(QGraphicsView):
             event.accept()
             return
 
+        if self._annot_transform is not None:
+            state = self._annot_transform
+            page: PageItem = state["page"]
+            local = page.mapFromScene(self.mapToScene(pos))
+            kind = state["kind"]
+            ann: Annotation = state["ann"]
+            item: AnnotationItem = state["item"]
+            if kind == "rotate":
+                piv: QPointF = state["pivot"]
+                angle = math.degrees(math.atan2(local.y() - piv.y(), local.x() - piv.x()))
+                origin: Annotation = state["origin"]
+                ann.rotation = norm_angle(origin.rotation + angle - state["start_angle"])
+            elif kind == "resize_rect":
+                origin = state["origin"]
+                c = origin.pivot()
+                th = origin.rotation
+                qx, qy = rotate_xy(local.x(), local.y(), c.x(), c.y(), -th)
+                b = origin.bbox()
+                left, top, right, bottom = b.left(), b.top(), b.right(), b.bottom()
+                if abs(norm_angle(th)) < 0.01:
+                    bounds = page.page_rect_pt()
+                    qx = max(bounds.left(), min(qx, bounds.right()))
+                    qy = max(bounds.top(), min(qy, bounds.bottom()))
+                handle = state["handle"]
+                if "w" in handle:
+                    left = min(qx, right - MIN_ANNOT_PT)
+                if "e" in handle:
+                    right = max(qx, left + MIN_ANNOT_PT)
+                if "n" in handle:
+                    top = min(qy, bottom - MIN_ANNOT_PT)
+                if "s" in handle:
+                    bottom = max(qy, top + MIN_ANNOT_PT)
+                if abs(norm_angle(th)) < 0.01:
+                    bounds = page.page_rect_pt()
+                    if left < bounds.left():
+                        left = bounds.left()
+                    if right > bounds.right():
+                        right = bounds.right()
+                    if top < bounds.top():
+                        top = bounds.top()
+                    if bottom > bounds.bottom():
+                        bottom = bounds.bottom()
+                w = max(MIN_ANNOT_PT, right - left)
+                h = max(MIN_ANNOT_PT, bottom - top)
+                ncx, ncy = rotate_xy((left + right) / 2.0, (top + bottom) / 2.0,
+                                     c.x(), c.y(), th)
+                ann.x1, ann.y1 = ncx - w / 2.0, ncy - h / 2.0
+                ann.x2, ann.y2 = ncx + w / 2.0, ncy + h / 2.0
+            elif kind == "resize_arrow":
+                bounds = page.page_rect_pt()
+                x = max(bounds.left(), min(local.x(), bounds.right()))
+                y = max(bounds.top(), min(local.y(), bounds.bottom()))
+                if state["handle"] == "p1":
+                    ann.x1, ann.y1 = x, y
+                else:
+                    ann.x2, ann.y2 = x, y
+            item.set_annotation(ann)
+            self.annotationEdited.emit()
+            self.viewport().update()
+            event.accept()
+            return
+
         if self._annot_drag is not None:
             state = self._annot_drag
             page: PageItem = state["page"]
@@ -1808,7 +2044,7 @@ class Canvas(QGraphicsView):
             origin: Annotation = state["origin"]
             dx, dy = local.x() - press.x(), local.y() - press.y()
             bounds = page.page_rect_pt()
-            bbox = origin.bbox()
+            bbox = origin.visual_bbox()
             if bbox.width() <= bounds.width():
                 dx = max(bounds.left() - bbox.left(),
                          min(dx, bounds.right() - bbox.right()))
@@ -1864,8 +2100,41 @@ class Canvas(QGraphicsView):
             super().mouseMoveEvent(event)
             return
 
+        if self.mode == "annot":
+            self._update_annot_hover(pos)
+
         self._update_hover_check(pos)
         super().mouseMoveEvent(event)
+
+    def _update_annot_hover(self, pos: QPoint) -> None:
+        """标注模式：悬停在编辑手柄 / 标注上时切换光标。"""
+        if self._annot_new or self._annot_drag or self._annot_transform:
+            return
+        scene_pos = self.mapToScene(pos)
+        sel = self.selected_annotation
+        if sel is not None and sel.uid in self.items:
+            page = self.items[sel.uid]
+            handle = sel.hit_handle(page.mapFromScene(scene_pos), self.zoom)
+            if handle:
+                if handle == "rotate":
+                    cur = Qt.PointingHandCursor
+                elif handle in ("n", "s"):
+                    cur = Qt.SizeVerCursor
+                elif handle in ("e", "w"):
+                    cur = Qt.SizeHorCursor
+                elif handle in ("nw", "se"):
+                    cur = Qt.SizeFDiagCursor
+                elif handle in ("ne", "sw"):
+                    cur = Qt.SizeBDiagCursor
+                else:
+                    cur = Qt.CrossCursor
+                self._set_cursor(cur)
+                return
+        for candidate in self.scene().items(scene_pos):
+            if isinstance(candidate, AnnotationItem):
+                self._set_cursor(Qt.SizeAllCursor)
+                return
+        self._set_cursor(Qt.CrossCursor)
 
     def _update_hover_check(self, pos: QPoint) -> None:
         """勾选框悬停高亮（只在浏览态、没在拖东西时算）。"""
@@ -1934,6 +2203,13 @@ class Canvas(QGraphicsView):
             event.accept()
             return
 
+        if self._annot_transform is not None:
+            self._annot_transform = None
+            self.annotationEdited.emit()
+            self.viewport().update()
+            event.accept()
+            return
+
         if self._annot_drag is not None:
             self._annot_drag = None
             self.viewport().update()
@@ -1987,6 +2263,18 @@ class Canvas(QGraphicsView):
         # 浏览模式下双击页面会发出 pageDoubleClicked：当前文档有可填表单时，主窗口据此进入
         # 填写模式（没有表单的文档双击无动作）；填写/标密模式下的双击照常交给场景，
         # 输入框里双击仍然可以选词。
+        if event.button() == Qt.LeftButton and self.mode == "annot":
+            # 标注模式双击文本标注 → 打开编辑框修改原文字（不是新建）
+            if self._annot_text is not None:
+                self._commit_annot_text()
+            scene_pos = self.mapToScene(event.position().toPoint())
+            for hit in self.scene().items(scene_pos):
+                if isinstance(hit, AnnotationItem):
+                    self._select_annotation(hit)
+                    if hit.annotation().shape == "text":
+                        self._begin_annot_text(hit.page, QPointF(0.0, 0.0), existing=hit)
+                    event.accept()
+                    return
         if event.button() == Qt.LeftButton and self.mode == "browse":
             # 注意 self.items 是画布的 uid→PageItem 字典，不能调 QGraphicsView.items()
             scene_pos = self.mapToScene(event.position().toPoint())
@@ -2203,6 +2491,10 @@ class Canvas(QGraphicsView):
                 return
         if self.mode == "annot" and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             if self.delete_selected_annotation():
+                event.accept()
+                return
+        if self.mode == "annot" and event.key() == Qt.Key_F2:
+            if self.start_text_edit_for_selected():
                 event.accept()
                 return
         if event.key() == Qt.Key_Escape and self.mode == "annot":

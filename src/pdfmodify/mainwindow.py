@@ -93,6 +93,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.redact_bar)
         self.annot_bar = self._build_annot_bar()
         layout.addWidget(self.annot_bar)
+        self.annot_edit_bar = self._build_annot_edit_bar()
+        layout.addWidget(self.annot_edit_bar)
         self.form_bar = self._build_form_bar()
         layout.addWidget(self.form_bar)
         self._form_total = 0
@@ -120,6 +122,8 @@ class MainWindow(QMainWindow):
         self.canvas.modeChanged.connect(self._on_mode_changed)
         self.canvas.formChanged.connect(self._on_form_changed)
         self.canvas.annotationsChanged.connect(self._on_annotations_changed)
+        self.canvas.annotationSelected.connect(self._on_annotation_selected)
+        self.canvas.annotationEdited.connect(self._on_annotation_edited)
         self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
@@ -131,6 +135,7 @@ class MainWindow(QMainWindow):
         self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
         self.annot_bar.setVisible(False)
+        self.annot_edit_bar.setVisible(False)
         self.form_bar.setVisible(False)
         self.canvas.apply_theme(self.theme_name)
         self._on_annotations_changed(0)
@@ -334,9 +339,72 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_leave_annot)
         return bar
 
-    def _refresh_annot_swatches(self) -> None:
+    def _build_annot_edit_bar(self) -> QFrame:
+        """选中一条已有标注时出现的属性编辑条（V5.3）：旋转 / 文本内容 / 完成编辑。
+
+        颜色与粗细沿用上方标注条的色块和滑条：选中标注后直接改它们就是改这条标注。
+        """
+        bar = QFrame(self)
+        bar.setObjectName("annotEditBar")
+        bar.setFixedHeight(42)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(6)
+
+        self.annot_edit_label = QLabel("正在编辑标注")
+        self.annot_edit_label.setStyleSheet("font-weight:600; color:#4D9BFF;")
+        self.annot_edit_label.setMinimumWidth(112)
+        layout.addWidget(self.annot_edit_label)
+
+        rot_tag = QLabel("旋转")
+        rot_tag.setObjectName("hint")
+        layout.addWidget(rot_tag)
+        self.annot_rot_slider = QSlider(Qt.Horizontal)
+        self.annot_rot_slider.setRange(0, 359)
+        self.annot_rot_slider.setSingleStep(5)
+        self.annot_rot_slider.setPageStep(15)
+        self.annot_rot_slider.setFixedWidth(96)
+        self.annot_rot_slider.setToolTip("横向拖动旋转选中的标注（0–359°；也可以直接拖画布上的圆形旋转手柄）")
+        self.annot_rot_slider.valueChanged.connect(self._on_annot_rot_slider)
+        layout.addWidget(self.annot_rot_slider)
+        self.annot_rot_spin = QDoubleSpinBox()
+        self.annot_rot_spin.setRange(0.0, 359.0)
+        self.annot_rot_spin.setDecimals(0)
+        self.annot_rot_spin.setSingleStep(5.0)
+        self.annot_rot_spin.setWrapping(True)
+        self.annot_rot_spin.setSuffix("°")
+        self.annot_rot_spin.setFixedWidth(68)
+        self.annot_rot_spin.setToolTip("直接输入旋转角度（0–359°）")
+        self.annot_rot_spin.valueChanged.connect(self._on_annot_rot_spin)
+        layout.addWidget(self.annot_rot_spin)
+
+        self.annot_text_tag = QLabel("内容")
+        self.annot_text_tag.setObjectName("hint")
+        layout.addWidget(self.annot_text_tag)
+        self.annot_text_edit = QLineEdit()
+        self.annot_text_edit.setPlaceholderText("修改标注文字（也支持在页面上双击文字）")
+        self.annot_text_edit.setFixedWidth(160)
+        self.annot_text_edit.setToolTip("修改选中文本标注的内容；输入即时生效，Enter 回到画布，Esc 取消选中的文字框")
+        self.annot_text_edit.textEdited.connect(self._on_annot_text_edited)
+        self.annot_text_edit.returnPressed.connect(lambda: self.canvas.setFocus())
+        layout.addWidget(self.annot_text_edit)
+
+        layout.addStretch(1)
+        hint = QLabel("拖手柄缩放/旋转 · 双击文字改字 · Del 删除")
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+
+        self.btn_annot_deselect = QPushButton("完成编辑")
+        self.btn_annot_deselect.setStyleSheet("padding: 4px 8px;")
+        self.btn_annot_deselect.setToolTip("取消选中这条标注，回到继续绘制 / 选择状态")
+        self.btn_annot_deselect.clicked.connect(self.canvas.clear_annotation_selection)
+        layout.addWidget(self.btn_annot_deselect)
+        return bar
+
+    def _refresh_annot_swatches(self, checked_color: str | None = None) -> None:
+        target = (checked_color or self._annot_color).upper()
         for value, btn in self._annot_swatches.items():
-            checked = value == self._annot_color.upper()
+            checked = value == target
             btn.setChecked(checked)
             border = "2px solid #2F7BF6" if checked else "1px solid #6B7280"
             btn.setStyleSheet(
@@ -344,6 +412,92 @@ class MainWindow(QMainWindow):
                 f" border-radius: 4px; padding: 0px; min-width: 15px; max-width: 15px;"
                 f" min-height: 15px; max-height: 15px; }}"
                 f"QPushButton:hover {{ border: 2px solid #2F7BF6; }}")
+
+    def _show_annot_width_ui(self, value: float) -> None:
+        """只更新粗细控件的显示值，不写默认值/配置、不改标注。"""
+        value = max(ANNOT_WIDTH_MIN, min(ANNOT_WIDTH_MAX, round(float(value), 1)))
+        if self.annot_width_slider.value() != int(round(value * 10)):
+            self.annot_width_slider.blockSignals(True)
+            self.annot_width_slider.setValue(int(round(value * 10)))
+            self.annot_width_slider.blockSignals(False)
+        if abs(self.annot_width_spin.value() - value) > 0.001:
+            self.annot_width_spin.blockSignals(True)
+            self.annot_width_spin.setValue(value)
+            self.annot_width_spin.blockSignals(False)
+
+    def _show_annot_rotation_ui(self, rotation: float) -> None:
+        deg = int(round(float(rotation))) % 360
+        if self.annot_rot_slider.value() != deg:
+            self.annot_rot_slider.blockSignals(True)
+            self.annot_rot_slider.setValue(deg)
+            self.annot_rot_slider.blockSignals(False)
+        if abs(self.annot_rot_spin.value() - deg) > 0.01:
+            self.annot_rot_spin.blockSignals(True)
+            self.annot_rot_spin.setValue(float(deg))
+            self.annot_rot_spin.blockSignals(False)
+
+    def _update_annot_label(self) -> None:
+        if not hasattr(self, "annot_label"):
+            return
+        count = self.canvas.annotation_count()
+        sel = self.canvas.selected_annotation
+        if sel is not None:
+            label = dict(ANNOT_SHAPES).get(sel.annotation().shape, sel.annotation().shape)
+            self.annot_label.setText(f"编辑{label} · 已标 {count} 处")
+        else:
+            self.annot_label.setText(f"标注 · 已标 {count} 处")
+
+    def _sync_annot_controls_from_selection(self) -> None:
+        """选中/取消选中标注时，把标注条与属性编辑条同步到这条标注的状态。"""
+        sel = self.canvas.selected_annotation
+        if sel is None:
+            self.annot_edit_bar.setVisible(False)
+            if hasattr(self, "annot_shape_combo"):
+                self.annot_shape_combo.setEnabled(True)
+            self._show_annot_width_ui(self._annot_width)
+            self._refresh_annot_swatches()
+            self._update_annot_label()
+            return
+        ann = sel.annotation()
+        self.annot_edit_bar.setVisible(self.canvas.mode == "annot")
+        shape_label = dict(ANNOT_SHAPES).get(ann.shape, ann.shape)
+        self.annot_edit_label.setText(f"正在编辑{shape_label}")
+        self.annot_shape_combo.setEnabled(False)
+        self.annot_shape_combo.setToolTip("正在编辑已有标注：形状固定；先点空白处或「完成编辑」取消选中，再选形状画新标注")
+        self._refresh_annot_swatches(ann.color)
+        self._show_annot_width_ui(ann.width)
+        self._show_annot_rotation_ui(ann.rotation)
+        is_text = ann.shape == "text"
+        self.annot_text_tag.setVisible(is_text)
+        self.annot_text_edit.setVisible(is_text)
+        if is_text and not self.annot_text_edit.hasFocus():
+            if self.annot_text_edit.text() != ann.text:
+                self.annot_text_edit.blockSignals(True)
+                self.annot_text_edit.setText(ann.text)
+                self.annot_text_edit.blockSignals(False)
+        self._update_annot_label()
+
+    def _on_annotation_selected(self, _item) -> None:
+        self._sync_annot_controls_from_selection()
+
+    def _on_annotation_edited(self) -> None:
+        self._sync_annot_controls_from_selection()
+
+    def _on_annot_rot_slider(self, value: int) -> None:
+        if self.canvas.selected_annotation is None:
+            return
+        self.canvas.update_selected_annotation(rotation=float(value))
+
+    def _on_annot_rot_spin(self, value: float) -> None:
+        if self.canvas.selected_annotation is None:
+            return
+        self.canvas.update_selected_annotation(rotation=float(value))
+
+    def _on_annot_text_edited(self, text: str) -> None:
+        if self.canvas.selected_annotation is None:
+            return
+        if text.strip():
+            self.canvas.update_selected_annotation(text=text)
 
     def _persist_annot_options(self) -> None:
         self.settings.set("annot_shape", self._annot_shape)
@@ -362,6 +516,8 @@ class MainWindow(QMainWindow):
     def _on_annot_color_chosen(self, color: str) -> None:
         self._annot_color = str(color).upper()
         self.canvas.set_annotation_style(color=self._annot_color)
+        if self.canvas.selected_annotation is not None:
+            self.canvas.update_selected_annotation(color=self._annot_color)
         self._refresh_annot_swatches()
         self._persist_annot_options()
 
@@ -374,15 +530,10 @@ class MainWindow(QMainWindow):
     def _set_annot_width_ui(self, value: float) -> None:
         value = max(ANNOT_WIDTH_MIN, min(ANNOT_WIDTH_MAX, round(float(value), 1)))
         self._annot_width = value
-        if self.annot_width_slider.value() != int(round(value * 10)):
-            self.annot_width_slider.blockSignals(True)
-            self.annot_width_slider.setValue(int(round(value * 10)))
-            self.annot_width_slider.blockSignals(False)
-        if abs(self.annot_width_spin.value() - value) > 0.001:
-            self.annot_width_spin.blockSignals(True)
-            self.annot_width_spin.setValue(value)
-            self.annot_width_spin.blockSignals(False)
+        self._show_annot_width_ui(value)
         self.canvas.set_annotation_style(width=value)
+        if self.canvas.selected_annotation is not None:
+            self.canvas.update_selected_annotation(width=value)
         self._persist_annot_options()
 
     def _build_form_bar(self) -> QFrame:
@@ -849,7 +1000,7 @@ class MainWindow(QMainWindow):
 
     def _on_annotations_changed(self, count: int) -> None:
         if hasattr(self, "annot_label"):
-            self.annot_label.setText(f"标注 · 已标 {count} 处")
+            self._update_annot_label()
         if hasattr(self, "btn_annot_apply"):
             self.btn_annot_apply.setEnabled(count > 0)
             self.btn_clear_annotations.setEnabled(count > 0)
@@ -1335,6 +1486,7 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
         self.canvas.setFocus()
         self._on_annotations_changed(self.canvas.annotation_count())
+        self._sync_annot_controls_from_selection()
 
     def _apply_annotations(self) -> None:
         if self.canvas.annotation_count() == 0:

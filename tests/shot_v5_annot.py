@@ -1,5 +1,6 @@
-"""V5.2 真实桌面截图：标注模式（深色 + 应用后 + 浅色），用于 README。
+"""V5.3 真实桌面截图：标注模式（深色 + 应用后 + 浅色），用于 README。
 
+含选中标注后的属性编辑条 / 旋转缩放手柄。
 运行：.venv\\Scripts\\python.exe tests\\shot_v5_annot.py
 输出：docs\\img\\v5-annot.png / v5-annot-applied.png / v5-annot-light.png
 """
@@ -99,6 +100,12 @@ def draw_annotations(win: MainWindow, fields: dict) -> None:
         editor.setText("合计需复核")
         QTest.keyClick(editor, Qt.Key_Return)
     pump(250)
+
+    # 5) 选中红色矩形并稍微旋转：展示 V5.3 的手柄与属性编辑条
+    if page.annotations:
+        c._select_annotation(page.annotations[0])
+        win.annot_rot_spin.setValue(12)
+        pump(260)
 
 
 def main() -> int:

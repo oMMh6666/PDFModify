@@ -678,6 +678,26 @@ def _parse_hex_color(value: object, fallback: tuple[float, float, float] = (0.89
     return fallback
 
 
+def _rotate_xy_deg(x: float, y: float, cx: float, cy: float, deg: float) -> tuple[float, float]:
+    """绕 (cx, cy) 顺时针旋转 deg 度（y 向下的页面坐标）。"""
+    if abs(deg) < 1e-9:
+        return x, y
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    dx, dy = x - cx, y - cy
+    return cx + dx * c - dy * s, cy + dx * s + dy * c
+
+
+def _spec_pivot(spec: dict, default: tuple[float, float]) -> tuple[float, float]:
+    raw = spec.get("pivot")
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        try:
+            return float(raw[0]), float(raw[1])
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
 def apply_page_annotations(doc: fitz.Document, page_no: int,
                            annotations: Sequence[dict]) -> int:
     """把一批标注（视觉坐标 pt）叠加到页面最上方，不修改原 PDF 内容。
@@ -686,9 +706,11 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
     再用 show_pdf_page(overlay=True) 挂到原页内容流最后——原页的文字、图片、
     矢量图形和表单控件都原样保留，只是视觉上多了一层标注。
     每个字典：
-      {"shape": "rect"|"ellipse", "rect": (x0,y0,x1,y1), "color": "#RRGGBB", "width": 3}
-      {"shape": "arrow", "p1": (x,y), "p2": (x,y), "color": ..., "width": ...}
-      {"shape": "text", "pos": (x,y), "text": "...", "color": ..., "width": ...}
+      {"shape": "rect"|"ellipse", "rect": (x0,y0,x1,y1), "color": "#RRGGBB", "width": 3,
+       "rotation": 0, "pivot": (cx,cy)}
+      {"shape": "arrow", "p1": (x,y), "p2": (x,y), "color": ..., "width": ..., "rotation": 0}
+      {"shape": "text", "pos": (x,y), "text": "...", "color": ..., "width": ..., "rotation": 0}
+    rotation 为绕 pivot（默认图形中心/文本近似框中心）顺时针角度（度）。
     """
     if not annotations or not doc_is_open(doc) or not (0 <= page_no < doc.page_count):
         return 0
@@ -703,20 +725,55 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
     try:
         op = overlay.new_page(width=width_pt, height=height_pt)
         shape = op.new_shape()
-        texts: list[tuple[tuple[float, float], str, float, tuple[float, float, float]]] = []
+        # (基线点, 文本, 字号, 颜色, 旋转角, 旋转中心)
+        texts: list[tuple[tuple[float, float], str, float, tuple[float, float, float],
+                          float, tuple[float, float]]] = []
         for spec in annotations:
             try:
                 kind = str(spec.get("shape") or "")
                 color = _parse_hex_color(spec.get("color"))
                 width = max(0.2, min(80.0, float(spec.get("width") or 3.0)))
+                try:
+                    rotation = float(spec.get("rotation") or 0.0) % 360.0
+                except (TypeError, ValueError):
+                    rotation = 0.0
+                rotated = abs(rotation) >= 0.01 and abs(rotation - 360.0) >= 0.01
                 if kind in ("rect", "ellipse"):
                     rect = fitz.Rect(spec.get("rect") or (0, 0, 0, 0)) & page_rect
                     if rect.is_empty or rect.width < 0.5 or rect.height < 0.5:
                         continue
-                    if kind == "rect":
-                        shape.draw_rect(rect)
+                    if not rotated:
+                        if kind == "rect":
+                            shape.draw_rect(rect)
+                        else:
+                            shape.draw_oval(rect)
                     else:
-                        shape.draw_oval(rect)
+                        cx0, cy0 = rect.x0 + rect.width / 2.0, rect.y0 + rect.height / 2.0
+                        cx, cy = _spec_pivot(spec, (cx0, cy0))
+                        if kind == "rect":
+                            corners = [(rect.x0, rect.y0), (rect.x1, rect.y0),
+                                       (rect.x1, rect.y1), (rect.x0, rect.y1)]
+                            pts = [fitz.Point(*_rotate_xy_deg(x, y, cx, cy, rotation))
+                                   for x, y in corners]
+                            shape.draw_polyline(pts + [pts[0]])
+                        else:
+                            # 旋转椭圆：4 段三次贝塞尔（仿射变换保持贝塞尔不变）
+                            rx, ry = rect.width / 2.0, rect.height / 2.0
+                            k = 0.5522847498307936
+                            segs = [
+                                ((cx0 + rx, cy0), (cx0 + rx, cy0 + ry * k),
+                                 (cx0 + rx * k, cy0 + ry), (cx0, cy0 + ry)),
+                                ((cx0, cy0 + ry), (cx0 - rx * k, cy0 + ry),
+                                 (cx0 - rx, cy0 + ry * k), (cx0 - rx, cy0)),
+                                ((cx0 - rx, cy0), (cx0 - rx, cy0 - ry * k),
+                                 (cx0 - rx * k, cy0 - ry), (cx0, cy0 - ry)),
+                                ((cx0, cy0 - ry), (cx0 + rx * k, cy0 - ry),
+                                 (cx0 + rx, cy0 - ry * k), (cx0 + rx, cy0)),
+                            ]
+                            for seg in segs:
+                                pts = [fitz.Point(*_rotate_xy_deg(px, py, cx, cy, rotation))
+                                       for px, py in seg]
+                                shape.draw_bezier(pts[0], pts[1], pts[2], pts[3])
                     shape.finish(color=color, width=width, closePath=True, lineCap=1, lineJoin=1)
                     applied += 1
                 elif kind == "arrow":
@@ -726,6 +783,11 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                                     max(page_rect.y0, min(float(raw1[1]), page_rect.y1)))
                     p2 = fitz.Point(max(page_rect.x0, min(float(raw2[0]), page_rect.x1)),
                                     max(page_rect.y0, min(float(raw2[1]), page_rect.y1)))
+                    if rotated:
+                        cx, cy = _spec_pivot(spec, ((p1.x + p2.x) / 2.0, (p1.y + p2.y) / 2.0))
+                        x1, y1 = _rotate_xy_deg(p1.x, p1.y, cx, cy, rotation)
+                        x2, y2 = _rotate_xy_deg(p2.x, p2.y, cx, cy, rotation)
+                        p1, p2 = fitz.Point(x1, y1), fitz.Point(x2, y2)
                     dx, dy = p2.x - p1.x, p2.y - p1.y
                     length = math.hypot(dx, dy)
                     if length < 0.5:
@@ -751,7 +813,11 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     py = max(page_rect.y0, min(float(raw[1]), page_rect.y1))
                     pos = fitz.Point(px, py)
                     fontsize = max(6.0, width * 4.0)
-                    texts.append(((pos.x, pos.y), text, fontsize, color))
+                    lines_txt = text.splitlines() or [text]
+                    tw = max(len(line) for line in lines_txt) * fontsize
+                    th = len(lines_txt) * fontsize * 1.3
+                    pivot = _spec_pivot(spec, (px + tw / 2.0, py + th / 2.0))
+                    texts.append(((pos.x, pos.y), text, fontsize, color, rotation, pivot))
                     applied += 1
             except Exception as exc:  # noqa: BLE001
                 _LOG.warning("跳过无法绘制的标注 %r: %s", spec, exc)
@@ -760,15 +826,24 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
 
         if texts:
             # 内置中文黑体（非嵌入，体积只增几十 KB），中英文都能正常显示
-            for (x, y), text, fontsize, color in texts:
+            for (x, y), text, fontsize, color, rotation, pivot in texts:
+                morph = None
+                if abs(rotation) >= 0.01:
+                    rad = math.radians(rotation)
+                    c, s = math.cos(rad), math.sin(rad)
+                    # PyMuPDF morph 矩阵的旋转方向与屏幕 y 向下坐标相反，这里取 (-sin, +sin)
+                    morph = (fitz.Point(pivot[0], pivot[1]),
+                             fitz.Matrix(c, -s, s, c, 0, 0))
                 for index, line in enumerate(text.splitlines() or [text]):
                     if not line:
                         continue
                     baseline = y + fontsize * (0.88 + index * 1.22)
-                    if baseline <= page_rect.y0 + 1 or baseline > page_rect.y1:
+                    if morph is None and (baseline <= page_rect.y0 + 1 or baseline > page_rect.y1):
                         continue
-                    op.insert_text((max(page_rect.x0 + 1, x), baseline), line,
-                                   fontsize=fontsize, fontname="china-s", color=color)
+                    kwargs = {"fontsize": fontsize, "fontname": "china-s", "color": color}
+                    if morph is not None:
+                        kwargs["morph"] = morph
+                    op.insert_text((max(page_rect.x0 + 1, x), baseline), line, **kwargs)
 
         if applied:
             page.show_pdf_page(page_rect, overlay, 0, overlay=True, keep_proportion=False)

@@ -15,8 +15,8 @@ import math
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPen, QPixmap,
-                           QPolygonF)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
+                           QPainterPathStroker, QPen, QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QGraphicsRectItem
 
 PAGE_BG = QColor("#FFFFFF")
@@ -49,6 +49,20 @@ def arrow_geometry(x1: float, y1: float, x2: float, y2: float,
                        (bx - px * half, by - py * half)])
 
 
+def rotate_xy(x: float, y: float, cx: float, cy: float, deg: float) -> tuple[float, float]:
+    """绕 (cx, cy) 顺时针旋转 deg 度（屏幕/PDF 的 y 向下坐标系）。"""
+    if abs(deg) < 1e-9:
+        return x, y
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    dx, dy = x - cx, y - cy
+    return cx + dx * c - dy * s, cy + dx * s + dy * c
+
+
+def norm_angle(deg: float) -> float:
+    return float(deg) % 360.0
+
+
 @dataclass
 class Annotation:
     """一条待应用的标注（坐标 = 页面显示坐标 pt，含用户旋转）。"""
@@ -61,10 +75,11 @@ class Annotation:
     x2: float = 0.0
     y2: float = 0.0
     text: str = ""
+    rotation: float = 0.0    # 绕 pivot 顺时针旋转角度（度，0~360）
 
     def clone(self) -> "Annotation":
         return Annotation(self.shape, self.color, self.width,
-                          self.x1, self.y1, self.x2, self.y2, self.text)
+                          self.x1, self.y1, self.x2, self.y2, self.text, self.rotation)
 
     def text_font_size(self) -> float:
         # 标注栏只有一个“粗细”控件：形状当线宽，文本按 ×4 当字号（默认 3 → 12pt）
@@ -75,11 +90,28 @@ class Annotation:
             return QRectF(self.x1, self.y1, self.x2 - self.x1, self.y2 - self.y1).normalized()
         if self.shape == "arrow":
             return QRectF(QPointF(self.x1, self.y1), QPointF(self.x2, self.y2)).normalized()
-        # text 的实际边界由图元按字体量；这里给一个近似框，供移动/选中判断
+        # text 的实际边界由图元按字体量；这里给一个近似框，供移动/选中/旋转中心判断
         size = self.text_font_size()
         lines = self.text.splitlines() or [""]
         width = max(len(line) for line in lines) * size
         return QRectF(self.x1, self.y1, max(size, width), max(size, len(lines) * size * 1.3))
+
+    def pivot(self) -> QPointF:
+        """旋转中心：图形外接框中心（文本用近似框，画布与 PDF 共用同一口径）。"""
+        return self.bbox().center()
+
+    def visual_bbox(self) -> QRectF:
+        """旋转后的视觉外接框（用于移动边界限制）。"""
+        rect = self.bbox()
+        if abs(norm_angle(self.rotation)) < 1e-6:
+            return rect
+        cx, cy = self.pivot().x(), self.pivot().y()
+        corners = [rotate_xy(x, y, cx, cy, self.rotation)
+                   for x, y in ((rect.left(), rect.top()), (rect.right(), rect.top()),
+                                (rect.right(), rect.bottom()), (rect.left(), rect.bottom()))]
+        xs = [p[0] for p in corners]
+        ys = [p[1] for p in corners]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
     def translate(self, dx: float, dy: float) -> None:
         self.x1 += dx
@@ -89,7 +121,11 @@ class Annotation:
 
 
 class AnnotationItem(QGraphicsObject):
-    """浮在页面之上的标注图元：只描边/写字，不填充、不擦除原页面内容。"""
+    """浮在页面之上的标注图元：只描边/写字，不填充、不擦除原页面内容。
+
+    选中后显示编辑手柄：矩形/椭圆 8 个缩放手柄，箭头 2 个端点手柄，所有形状都有
+    上方圆形旋转手柄；拖动即可原地修改，Del 删除。
+    """
 
     def __init__(self, canvas, uid: str, annotation: Annotation, page: "PageItem") -> None:
         super().__init__(page)
@@ -112,8 +148,12 @@ class AnnotationItem(QGraphicsObject):
 
     def set_selected(self, selected: bool) -> None:
         if selected != self.selected:
+            self.prepareGeometryChange()
             self.selected = selected
             self.update()
+
+    def _zoom(self) -> float:
+        return max(0.05, float(getattr(self.canvas, "zoom", 1.0)))
 
     def _font(self) -> QFont:
         font = QFont("Microsoft YaHei")
@@ -133,9 +173,109 @@ class AnnotationItem(QGraphicsObject):
         height = metrics.lineSpacing() * len(lines)
         return QRectF(ann.x1, ann.y1, max(1.0, width), max(1.0, height))
 
+    def map_local_to_page(self, pt: QPointF) -> QPointF:
+        """把一个未旋转的本地坐标点按当前旋转角映射到页面显示坐标。"""
+        x, y = rotate_xy(pt.x(), pt.y(), self.ann.pivot().x(), self.ann.pivot().y(),
+                         self.ann.rotation)
+        return QPointF(x, y)
+
+    def map_page_to_local(self, pt: QPointF) -> QPointF:
+        """页面显示坐标 → 未旋转的标注本地坐标（旋转的逆变换）。"""
+        x, y = rotate_xy(pt.x(), pt.y(), self.ann.pivot().x(), self.ann.pivot().y(),
+                         -self.ann.rotation)
+        return QPointF(x, y)
+
+    def rotation_handle_pos(self) -> QPointF:
+        rect = self.content_rect()
+        return QPointF(rect.center().x(), rect.top() - 26.0 / self._zoom())
+
+    def handle_positions(self) -> dict[str, QPointF]:
+        """选中时的编辑手柄（未旋转本地坐标）。名：nw/n/ne/e/se/s/sw/w、p1/p2、rotate。"""
+        rect = self.content_rect()
+        out: dict[str, QPointF] = {}
+        if self.ann.shape in ("rect", "ellipse"):
+            cx, cy = rect.center().x(), rect.center().y()
+            out = {
+                "nw": QPointF(rect.left(), rect.top()), "n": QPointF(cx, rect.top()),
+                "ne": QPointF(rect.right(), rect.top()), "e": QPointF(rect.right(), cy),
+                "se": QPointF(rect.right(), rect.bottom()), "s": QPointF(cx, rect.bottom()),
+                "sw": QPointF(rect.left(), rect.bottom()), "w": QPointF(rect.left(), cy),
+            }
+        elif self.ann.shape == "arrow":
+            out = {"p1": QPointF(self.ann.x1, self.ann.y1),
+                   "p2": QPointF(self.ann.x2, self.ann.y2)}
+        out["rotate"] = self.rotation_handle_pos()
+        return out
+
+    def hit_handle(self, page_local: QPointF, zoom: float | None = None) -> str | None:
+        """鼠标在页面本地坐标 page_local 上命中的手柄名；未选中或没命中返回 None。"""
+        if not self.selected:
+            return None
+        local = self.map_page_to_local(page_local)
+        z = max(0.05, float(zoom) if zoom else self._zoom())
+        radius = max(6.0, 9.0 / z)
+        best_name, best_d = None, None
+        for name, pt in self.handle_positions().items():
+            d = math.hypot(local.x() - pt.x(), local.y() - pt.y())
+            if d <= radius and (best_d is None or d < best_d):
+                best_name, best_d = name, d
+        return best_name
+
+    def shape(self) -> QPainterPath:  # noqa: N802
+        """实际命中区域（不含选中时扩大的手柄包围盒）。
+
+        这样旋转/缩放手柄附近点空白处不会误选到整条标注，拖新标注也不会被选中扩大框吃掉。
+        """
+        ann = self.ann
+        z = self._zoom()
+        margin = max(2.5, 5.0 / z)
+        path = QPainterPath()
+        if ann.shape in ("rect", "ellipse"):
+            rect = self.content_rect().adjusted(-margin, -margin, margin, margin)
+            if ann.shape == "rect":
+                path.addRect(rect)
+            else:
+                path.addEllipse(rect)
+        elif ann.shape == "arrow":
+            geom = arrow_geometry(ann.x1, ann.y1, ann.x2, ann.y2, float(ann.width))
+            if geom is not None:
+                (bx, by), head = geom
+                line = QPainterPath()
+                line.moveTo(ann.x1, ann.y1)
+                line.lineTo(bx, by)
+                stroker = QPainterPathStroker()
+                stroker.setWidth(max(10.0 / z, float(ann.width) + 8.0 / z))
+                path.addPath(stroker.createStroke(line))
+                poly = QPainterPath()
+                poly.addPolygon(QPolygonF([QPointF(x, y) for x, y in head]))
+                path.addPath(poly)
+        else:
+            path.addRect(self.content_rect().adjusted(-margin, -margin, margin, margin))
+        if abs(norm_angle(ann.rotation)) >= 1e-6:
+            cx, cy = ann.pivot().x(), ann.pivot().y()
+            tf = QTransform()
+            tf.translate(cx, cy)
+            tf.rotate(ann.rotation)
+            tf.translate(-cx, -cy)
+            path = tf.map(path)
+        return path
+
     def boundingRect(self) -> QRectF:  # noqa: N802
         pad = max(float(self.ann.width), 8.0) + 6.0
-        return self.content_rect().adjusted(-pad, -pad, pad, pad)
+        base = self.content_rect().adjusted(-pad, -pad, pad, pad)
+        if self.selected:
+            extra = 30.0 / self._zoom()
+            base = base.adjusted(-extra, -extra, extra, extra)
+        if abs(norm_angle(self.ann.rotation)) >= 1e-6:
+            cx, cy = self.ann.pivot().x(), self.ann.pivot().y()
+            xs, ys = [], []
+            for x, y in ((base.left(), base.top()), (base.right(), base.top()),
+                         (base.right(), base.bottom()), (base.left(), base.bottom())):
+                rx, ry = rotate_xy(x, y, cx, cy, self.ann.rotation)
+                xs.append(rx)
+                ys.append(ry)
+            return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        return base
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         ann = self.ann
@@ -146,6 +286,13 @@ class AnnotationItem(QGraphicsObject):
         pen = QPen(color, max(0.2, float(ann.width)))
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
+
+        pivot = ann.pivot()
+        painter.save()
+        if abs(norm_angle(ann.rotation)) >= 1e-6:
+            painter.translate(pivot)
+            painter.rotate(ann.rotation)
+            painter.translate(-pivot)
 
         if ann.shape == "rect":
             painter.setPen(pen)
@@ -173,11 +320,32 @@ class AnnotationItem(QGraphicsObject):
             painter.drawText(rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextDontClip, ann.text)
 
         if self.selected:
+            zoom = self._zoom()
+            rect = self.content_rect()
+            frame = rect.adjusted(-3.0, -3.0, 3.0, 3.0)
             sel = QPen(QColor("#2F7BF6"), 1.2, Qt.DashLine)
             sel.setCosmetic(True)
             painter.setPen(sel)
             painter.setBrush(Qt.NoBrush)
-            painter.drawRect(self.content_rect().adjusted(-3, -3, 3, 3))
+            painter.drawRect(frame)
+
+            edge = QPen(QColor("#2F7BF6"), 1.4)
+            edge.setCosmetic(True)
+            hs = max(2.6, 4.2 / zoom)
+            handles = self.handle_positions()
+            rot_pt = handles.get("rotate")
+            if rot_pt is not None:
+                painter.setPen(edge)
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.drawLine(QPointF(frame.center().x(), frame.top()), rot_pt)
+                painter.drawEllipse(rot_pt, hs, hs)
+            for name, pt in handles.items():
+                if name == "rotate":
+                    continue
+                painter.setPen(edge)
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.drawRect(QRectF(pt.x() - hs, pt.y() - hs, hs * 2, hs * 2))
+        painter.restore()
 
 
 class PageItem(QGraphicsObject):

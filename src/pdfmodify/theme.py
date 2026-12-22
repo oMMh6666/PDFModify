@@ -223,6 +223,11 @@ def stylesheet(theme: str) -> str:
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
     }}
+    QFrame#annotEditBar {{
+        background: {c['panel']};
+        border-bottom: 1px solid {c['border']};
+        border-top: 1px solid {c['border']};
+    }}
     QFrame#formBar {{
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
