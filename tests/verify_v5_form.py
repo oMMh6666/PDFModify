@@ -33,9 +33,11 @@ SAMPLES = os.path.join(HERE, "samples")
 SHOTS = os.path.join(HERE, "shots")
 TMP = tempfile.mkdtemp(prefix="pdfmodify_v5_form_")
 
-SRC = os.path.join(SAMPLES, "出差申请表.pdf")
+SRC = os.path.join(SAMPLES, "差旅报销单-示例.pdf")
 if not os.path.exists(SRC):
-    SRC = os.path.join(os.path.expanduser("~"), "Desktop", "出差申请表.pdf")
+    sys.path.insert(0, HERE)
+    from make_form_samples import ensure_samples
+    SRC, _ = ensure_samples()
 
 PASS, FAIL = [], []
 
@@ -136,7 +138,7 @@ def widget_map(doc: fitz.Document, page_no: int = 0):
 # =========================================================================== #
 def core_tests() -> None:
     print("== 核心层 ==")
-    check("测试样本存在（出差申请表.pdf）", os.path.exists(SRC), SRC)
+    check("测试样本存在（合成样张 差旅报销单-示例.pdf）", os.path.exists(SRC), SRC)
     orig_size = os.path.getsize(SRC)
     doc = fitz.open(SRC)
 
@@ -258,7 +260,7 @@ def core_tests() -> None:
     same_foot = (dark_pixels(pix0, foot) == dark_pixels(pix1, foot))
     check("页脚「Page 1 / 1」等原稿文字未受影响", same_foot,
           f"原 {dark_pixels(pix0, foot)} px / 填后 {dark_pixels(pix1, foot)} px")
-    check("原 PDF 的文字仍可提取（含 '出差申请表'）", "出差申请表" in page1.get_text(), page1.get_text()[:40].replace("\n", " "))
+    check("原 PDF 的文字仍可提取（含 '差旅报销单'）", "差旅报销单" in page1.get_text(), page1.get_text()[:40].replace("\n", " "))
 
     print("\n[5. 第二次修改：新汉字（首次子集里没有的字）也要显示]")
     fields2 = pdfcore.page_form_fields(doc, 0)
@@ -315,7 +317,7 @@ def core_tests() -> None:
     epix = render(edoc.load_page(0))
     check("导出 PDF 渲染出中文（导出页同样嵌入字体）", dark_pixels(epix, rects["fill_16"]) >= 25 and dark_pixels(epix, rects["Check Box2"]) > 8,
           f"fill_16={dark_pixels(epix, rects['fill_16'])} px")
-    check("导出 PDF 保留原页面内容与页脚", "出差申请表" in edoc.load_page(0).get_text() and dark_pixels(epix, foot) > 0)
+    check("导出 PDF 保留原页面内容与页脚", "差旅报销单" in edoc.load_page(0).get_text() and dark_pixels(epix, foot) > 0)
     edoc.close()
 
     print("\n[7. 撤销 / 重做（整份文档快照，控件不能丢）]")
@@ -524,7 +526,7 @@ def ui_tests() -> None:
 
     win.open_files([SRC])
     pump(350)
-    check("打开出差申请表：act_form 启用、页面就绪", win.act_form.isEnabled() and len(win.model.pages) == 1)
+    check("打开差旅报销单：act_form 启用、页面就绪", win.act_form.isEnabled() and len(win.model.pages) == 1)
     check("初始模式 browse、act_form 未勾选、表单条隐藏",
           win.canvas.mode == "browse" and not win.act_form.isChecked() and not win.form_bar.isVisible())
     check("表单条标签：可填 18 项 · 已改 0 项", win.form_label.text() == "可填 18 项 · 已改 0 项", win.form_label.text())

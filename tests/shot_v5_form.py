@@ -28,7 +28,11 @@ SHOTS = os.path.join(ROOT, "docs", "img")
 TMP = os.path.join(HERE, "tmp_v5")
 os.makedirs(SHOTS, exist_ok=True)
 os.makedirs(TMP, exist_ok=True)
-SAMPLE = os.path.join(HERE, "samples", "出差申请表.pdf")
+SAMPLE = os.path.join(HERE, "samples", "差旅报销单-示例.pdf")
+if not os.path.exists(SAMPLE):
+    sys.path.insert(0, HERE)
+    from make_form_samples import ensure_samples
+    SAMPLE, _ = ensure_samples()
 
 
 def pump(ms: int = 200) -> None:

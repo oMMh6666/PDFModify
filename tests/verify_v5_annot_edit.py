@@ -32,7 +32,11 @@ from pdfmodify.settings import Settings  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLES = os.path.join(HERE, "samples")
 TMP = tempfile.mkdtemp(prefix="pdfmodify_v5_annot_edit_")
-SRC_FORM = os.path.join(SAMPLES, "出差申请表.pdf")
+SRC_FORM = os.path.join(SAMPLES, "差旅报销单-示例.pdf")
+if not os.path.exists(SRC_FORM):
+    sys.path.insert(0, HERE)
+    from make_form_samples import ensure_samples
+    SRC_FORM, _ = ensure_samples()
 
 PASS, FAIL = [], []
 

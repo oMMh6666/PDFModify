@@ -32,7 +32,11 @@ from pdfmodify.settings import (  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLES = os.path.join(HERE, "samples")
 TMP = tempfile.mkdtemp(prefix="pdfmodify_v5_annot_")
-SRC_FORM = os.path.join(SAMPLES, "出差申请表.pdf")
+SRC_FORM = os.path.join(SAMPLES, "差旅报销单-示例.pdf")
+if not os.path.exists(SRC_FORM):
+    sys.path.insert(0, HERE)
+    from make_form_samples import ensure_samples
+    SRC_FORM, _ = ensure_samples()
 
 PASS, FAIL = [], []
 
@@ -145,7 +149,7 @@ def core_tests() -> None:
           and "标注文本" in "".join(reopened.load_page(0).get_text().split()))
     reopened.close()
 
-    # --- 出差申请表：表单控件与原内容在叠加标注后原样保留 ---
+    # --- 差旅报销单合成样张：表单控件与原内容在叠加标注后原样保留 ---
     form_doc = fitz.open(SRC_FORM)
     fpage = form_doc.load_page(0)
     f_words = {w[4] for w in fpage.get_text("words")}
