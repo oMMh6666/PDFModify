@@ -369,6 +369,205 @@ class AnnotationItem(QGraphicsObject):
         painter.restore()
 
 
+@dataclass
+class Signature:
+    """一条待应用的签名图片（坐标 = 页面显示坐标 pt，含用户旋转）。"""
+
+    image_path: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    rotation: float = 0.0    # 绕 pivot 顺时针旋转角度（度，0~360）
+
+    def clone(self) -> "Signature":
+        return Signature(self.image_path, self.x1, self.y1, self.x2, self.y2, self.rotation)
+
+    def bbox(self) -> QRectF:
+        return QRectF(self.x1, self.y1, self.x2 - self.x1, self.y2 - self.y1).normalized()
+
+    def pivot(self) -> QPointF:
+        return self.bbox().center()
+
+    def visual_bbox(self) -> QRectF:
+        """旋转后的视觉外接框（用于移动/缩放边界限制）。"""
+        rect = self.bbox()
+        if abs(norm_angle(self.rotation)) < 1e-6:
+            return rect
+        cx, cy = self.pivot().x(), self.pivot().y()
+        corners = [rotate_xy(x, y, cx, cy, self.rotation)
+                   for x, y in ((rect.left(), rect.top()), (rect.right(), rect.top()),
+                                (rect.right(), rect.bottom()), (rect.left(), rect.bottom()))]
+        xs = [p[0] for p in corners]
+        ys = [p[1] for p in corners]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.x1 += dx
+        self.y1 += dy
+        self.x2 += dx
+        self.y2 += dy
+
+
+class SignatureItem(QGraphicsObject):
+    """浮在页面之上的签名图片图元：带透明通道的 PNG，支持拖动/缩放/旋转。"""
+
+    def __init__(self, canvas, uid: str, signature: Signature, page: "PageItem",
+                 pixmap: QPixmap | None = None) -> None:
+        super().__init__(page)
+        self.canvas = canvas
+        self.uid = uid
+        self.page = page
+        self.sig = signature
+        self.selected = False
+        self._pixmap = pixmap if pixmap is not None else QPixmap(signature.image_path)
+        # 最近一次已提交给 QGraphicsScene 索引的几何副本：即使调用方原地改了
+        # signature（和外部列表共享同一个对象），也能先按旧几何安全通知场景，
+        # 避免 QGraphicsScene 的 BSP 索引残留旧矩形导致 Qt 绘制/删除时崩溃。
+        self._committed_sig = signature.clone()
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+        self.setZValue(70)
+
+    def signature(self) -> Signature:
+        return self.sig
+
+    def set_signature(self, signature: Signature) -> None:
+        if signature is self.sig:
+            # 同一个对象被原地改了几何：先换回已提交的旧副本，让 prepareGeometryChange
+            # 按旧 boundingRect 正确地从场景索引里移除，再换上新几何。
+            self.sig = self._committed_sig
+        self.prepareGeometryChange()
+        old_path = self.sig.image_path
+        self.sig = signature
+        self._committed_sig = signature.clone()
+        if signature.image_path != old_path or self._pixmap.isNull():
+            self._pixmap = QPixmap(signature.image_path)
+        self.update()
+
+    def set_selected(self, selected: bool) -> None:
+        if selected != self.selected:
+            self.prepareGeometryChange()
+            self.selected = selected
+            self.update()
+
+    def _zoom(self) -> float:
+        return max(0.05, float(getattr(self.canvas, "zoom", 1.0)))
+
+    def content_rect(self) -> QRectF:
+        return self.sig.bbox()
+
+    def map_local_to_page(self, pt: QPointF) -> QPointF:
+        x, y = rotate_xy(pt.x(), pt.y(), self.sig.pivot().x(), self.sig.pivot().y(),
+                         self.sig.rotation)
+        return QPointF(x, y)
+
+    def map_page_to_local(self, pt: QPointF) -> QPointF:
+        x, y = rotate_xy(pt.x(), pt.y(), self.sig.pivot().x(), self.sig.pivot().y(),
+                         -self.sig.rotation)
+        return QPointF(x, y)
+
+    def rotation_handle_pos(self) -> QPointF:
+        rect = self.content_rect()
+        return QPointF(rect.center().x(), rect.top() - 26.0 / self._zoom())
+
+    def handle_positions(self) -> dict[str, QPointF]:
+        rect = self.content_rect()
+        cx, cy = rect.center().x(), rect.center().y()
+        out = {
+            "nw": QPointF(rect.left(), rect.top()), "n": QPointF(cx, rect.top()),
+            "ne": QPointF(rect.right(), rect.top()), "e": QPointF(rect.right(), cy),
+            "se": QPointF(rect.right(), rect.bottom()), "s": QPointF(cx, rect.bottom()),
+            "sw": QPointF(rect.left(), rect.bottom()), "w": QPointF(rect.left(), cy),
+        }
+        out["rotate"] = self.rotation_handle_pos()
+        return out
+
+    def hit_handle(self, page_local: QPointF, zoom: float | None = None) -> str | None:
+        if not self.selected:
+            return None
+        local = self.map_page_to_local(page_local)
+        z = max(0.05, float(zoom) if zoom else self._zoom())
+        radius = max(6.0, 9.0 / z)
+        best_name, best_d = None, None
+        for name, pt in self.handle_positions().items():
+            d = math.hypot(local.x() - pt.x(), local.y() - pt.y())
+            if d <= radius and (best_d is None or d < best_d):
+                best_name, best_d = name, d
+        return best_name
+
+    def shape(self) -> QPainterPath:  # noqa: N802
+        z = self._zoom()
+        margin = max(2.5, 5.0 / z)
+        path = QPainterPath()
+        path.addRect(self.content_rect().adjusted(-margin, -margin, margin, margin))
+        if abs(norm_angle(self.sig.rotation)) >= 1e-6:
+            cx, cy = self.sig.pivot().x(), self.sig.pivot().y()
+            tf = QTransform()
+            tf.translate(cx, cy)
+            tf.rotate(self.sig.rotation)
+            tf.translate(-cx, -cy)
+            path = tf.map(path)
+        return path
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        pad = 10.0
+        base = self.content_rect().adjusted(-pad, -pad, pad, pad)
+        if self.selected:
+            extra = 30.0 / self._zoom()
+            base = base.adjusted(-extra, -extra, extra, extra)
+        if abs(norm_angle(self.sig.rotation)) >= 1e-6:
+            cx, cy = self.sig.pivot().x(), self.sig.pivot().y()
+            xs, ys = [], []
+            for x, y in ((base.left(), base.top()), (base.right(), base.top()),
+                         (base.right(), base.bottom()), (base.left(), base.bottom())):
+                rx, ry = rotate_xy(x, y, cx, cy, self.sig.rotation)
+                xs.append(rx)
+                ys.append(ry)
+            return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        return base
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        sig = self.sig
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        pivot = sig.pivot()
+        painter.save()
+        if abs(norm_angle(sig.rotation)) >= 1e-6:
+            painter.translate(pivot)
+            painter.rotate(sig.rotation)
+            painter.translate(-pivot)
+        rect = self.content_rect()
+        if not self._pixmap.isNull():
+            painter.drawPixmap(rect, self._pixmap, QRectF(self._pixmap.rect()))
+        if self.selected:
+            zoom = self._zoom()
+            frame = rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+            sel = QPen(QColor("#2F7BF6"), 1.2, Qt.DashLine)
+            sel.setCosmetic(True)
+            painter.setPen(sel)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(frame)
+
+            edge = QPen(QColor("#2F7BF6"), 1.4)
+            edge.setCosmetic(True)
+            hs = max(2.6, 4.2 / zoom)
+            handles = self.handle_positions()
+            rot_pt = handles.get("rotate")
+            if rot_pt is not None:
+                painter.setPen(edge)
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.drawLine(QPointF(frame.center().x(), frame.top()), rot_pt)
+                painter.drawEllipse(rot_pt, hs, hs)
+            for name, pt in handles.items():
+                if name == "rotate":
+                    continue
+                painter.setPen(edge)
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.drawRect(QRectF(pt.x() - hs, pt.y() - hs, hs * 2, hs * 2))
+        painter.restore()
+
+
 class PageItem(QGraphicsObject):
     """一页（显示为位图，含选中边框）。"""
 
@@ -392,6 +591,7 @@ class PageItem(QGraphicsObject):
         self._detail_version = -1
         self.boxes: list["RedactBox"] = []
         self.annotations: list["AnnotationItem"] = []
+        self.signatures: list["SignatureItem"] = []
         self.setAcceptedMouseButtons(Qt.NoButton)
         self.setAcceptHoverEvents(False)
         self.setCacheMode(QGraphicsItem.NoCache)
@@ -617,6 +817,9 @@ class PageItem(QGraphicsObject):
 
         # 搜索命中高亮叠在页面内容之上（选中边框之下）
         self.canvas.paint_search_marks(painter, self.ref.uid)
+
+        # 文字选区高亮叠在页面内容之上（V6.1，同样在选中边框之下）
+        self.canvas.paint_text_selection(painter, self.ref.uid)
 
         pen = QPen(BORDER_SELECTED if self._selected else self.canvas.border_color())
         pen.setCosmetic(True)

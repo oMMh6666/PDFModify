@@ -188,6 +188,20 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawLine(QPointF(21.2, 35.5), QPointF(24.8, 35.5))
         painter.drawLine(QPointF(21.2, 42.5), QPointF(24.8, 42.5))
 
+    elif name == "sign":
+        # 签名：页面外框 + 手写签名连笔 + 底部签字横线
+        painter.drawRect(QRectF(12, 10, 40, 44))
+        pen = _pen(color, 3.6)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        path = QPainterPath(QPointF(18, 39))
+        path.cubicTo(QPointF(22, 29), QPointF(26, 45), QPointF(31, 36))
+        path.cubicTo(QPointF(35, 30), QPointF(39, 44), QPointF(46, 33))
+        painter.drawPath(path)
+        underline = _pen(color, 3.0)
+        painter.setPen(underline)
+        painter.drawLine(QPointF(18, 47), QPointF(46, 47))
+
     elif name == "zoom_in" or name == "zoom_out":
         painter.drawEllipse(QRectF(12, 12, 28, 28))
         painter.drawLine(QPointF(38, 38), QPointF(52, 52))

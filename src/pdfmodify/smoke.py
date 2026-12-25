@@ -210,6 +210,46 @@ def run(report_path: str) -> int:
         aprobe.close()
         pdfcore.close_quietly(adoc)
 
+        # ---- V6.2：签名 PNG（透明通道 + 任意角旋转，依赖随包携带的 Pillow）----
+        sign_path = os.path.join(tmp, "sign.png")
+        from PIL import Image
+
+        simg = Image.new("RGBA", (100, 50), (0, 0, 0, 0))
+        for sy in range(50):
+            for sx in range(100):
+                if sx < 50:
+                    simg.putpixel((sx, sy), (230, 30, 30, 255))
+                else:
+                    simg.putpixel((sx, sy), (30, 60, 230, 255))
+        simg.save(sign_path, format="PNG")
+        from .signature import import_signature_png, list_signature_files
+        sig_dir = os.path.join(tmp, "signature")
+        sig_saved, sig_err = import_signature_png(sign_path, sig_dir)
+        check("签名：PNG 保存到 signature 目录并可列出",
+              bool(sig_saved) and not sig_err
+              and os.path.dirname(sig_saved) == os.path.abspath(sig_dir)
+              and list_signature_files(sig_dir) == [sig_saved],
+              f"saved={os.path.basename(sig_saved)} err={sig_err!r}")
+        sdoc = pdfcore.open_document(plain)
+        scount = pdfcore.apply_page_annotations(sdoc, 0, [{
+            "shape": "image", "image_path": sign_path,
+            "rect": (160, 120, 240, 160), "pivot": (200, 140), "rotation": 30,
+        }])
+        simgs = sdoc[0].get_images(full=True)
+        check("签名：带透明通道 PNG 图片叠加成功",
+              scount == 1 and len(simgs) >= 1 and any(info[1] for info in simgs),
+              f"count={scount} smask={any(info[1] for info in simgs)}")
+        spix = pdfcore.render_page_pixmap(sdoc, 0, 800)   # 页面 400pt 宽 → 2 倍像素
+        # 在旋转后的局部 x 轴左侧取样（原图左半为红色）
+        rad = math.radians(30)
+        px_s = int(round((200 - 12 * math.cos(rad)) * 2))
+        py_s = int(round((140 - 12 * math.sin(rad)) * 2))
+        sr, sg, sb = spix.pixel(min(max(px_s, 0), spix.width - 1),
+                                min(max(py_s, 0), spix.height - 1))
+        check("签名：旋转 30° 后红色半区渲染正确", sr > 170 and sg < 110 and sb < 110,
+              f"pixel=({sr},{sg},{sb})")
+        pdfcore.close_quietly(sdoc)
+
         tpls = default_templates()
         nup_path = os.path.join(tmp, "nup.pdf")
         nup_doc, sheets = pdfcore.build_nup_document(

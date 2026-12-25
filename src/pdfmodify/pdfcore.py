@@ -16,6 +16,7 @@ UI 层完全不碰 fitz，这样：
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import os
@@ -698,6 +699,33 @@ def _spec_pivot(spec: dict, default: tuple[float, float]) -> tuple[float, float]
     return default
 
 
+def _insert_signature_image(op: "fitz.Page", image_path: str, rect: "fitz.Rect",
+                            rotation: float, pivot: tuple[float, float]) -> None:
+    """把带透明通道的 PNG 签名图插入叠加页；任意角度旋转先在 RGBA 像素上转好再嵌入。"""
+    from PIL import Image  # Pillow 已是项目依赖（requirements.txt / build.py）
+
+    with Image.open(image_path) as source:
+        image = source.convert("RGBA")
+        if abs(rotation) >= 0.01:
+            # 屏幕/PDF 角度是顺时针为正；Pillow rotate() 正角是逆时针，所以取 -rotation。
+            image = image.rotate(-rotation, resample=Image.Resampling.BICUBIC, expand=True)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+    data = buffer.getvalue()
+    if abs(rotation) >= 0.01:
+        w, h = rect.width, rect.height
+        rad = math.radians(rotation)
+        cos_a, sin_a = abs(math.cos(rad)), abs(math.sin(rad))
+        bw = w * cos_a + h * sin_a
+        bh = w * sin_a + h * cos_a
+        cx, cy = pivot
+        target = fitz.Rect(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0)
+    else:
+        target = rect
+    # stream=PNG 字节流：PyMuPDF 会把 alpha 通道写成 /SMask，透明背景保持透明
+    op.insert_image(target, stream=data, overlay=True, keep_proportion=False)
+
+
 def apply_page_annotations(doc: fitz.Document, page_no: int,
                            annotations: Sequence[dict]) -> int:
     """把一批标注（视觉坐标 pt）叠加到页面最上方，不修改原 PDF 内容。
@@ -710,6 +738,8 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
        "rotation": 0, "pivot": (cx,cy)}
       {"shape": "arrow", "p1": (x,y), "p2": (x,y), "color": ..., "width": ..., "rotation": 0}
       {"shape": "text", "pos": (x,y), "text": "...", "color": ..., "width": ..., "rotation": 0}
+      {"shape": "image", "image_path": "...png", "rect": (x0,y0,x1,y1),
+       "pivot": (cx,cy), "rotation": 0}（签名图片，保留 alpha 透明通道）
     rotation 为绕 pivot（默认图形中心/文本近似框中心）顺时针角度（度）。
     """
     if not annotations or not doc_is_open(doc) or not (0 <= page_no < doc.page_count):
@@ -728,6 +758,8 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
         # (基线点, 文本, 字号, 颜色, 旋转角, 旋转中心)
         texts: list[tuple[tuple[float, float], str, float, tuple[float, float, float],
                           float, tuple[float, float]]] = []
+        # (图片路径, 未旋转矩形, 旋转角, 旋转中心)
+        images: list[tuple[str, "fitz.Rect", float, tuple[float, float]]] = []
         for spec in annotations:
             try:
                 kind = str(spec.get("shape") or "")
@@ -819,10 +851,29 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     pivot = _spec_pivot(spec, (px + tw / 2.0, py + th / 2.0))
                     texts.append(((pos.x, pos.y), text, fontsize, color, rotation, pivot))
                     applied += 1
+                elif kind == "image":
+                    image_path = str(spec.get("image_path") or "")
+                    if not image_path or not os.path.isfile(image_path):
+                        continue
+                    rect = fitz.Rect(spec.get("rect") or (0, 0, 0, 0))
+                    if rect.is_empty or rect.width < 0.5 or rect.height < 0.5:
+                        continue
+                    default_pivot = (rect.x0 + rect.width / 2.0, rect.y0 + rect.height / 2.0)
+                    pivot = _spec_pivot(spec, default_pivot)
+                    images.append((image_path, rect, rotation, pivot))
+                    applied += 1
             except Exception as exc:  # noqa: BLE001
                 _LOG.warning("跳过无法绘制的标注 %r: %s", spec, exc)
                 continue
         shape.commit()
+
+        if images:
+            for image_path, rect, rotation, pivot in images:
+                try:
+                    _insert_signature_image(op, image_path, rect, rotation, pivot)
+                except Exception as exc:  # noqa: BLE001
+                    _LOG.warning("跳过无法绘制的签名图片 %r: %s", image_path, exc)
+                    applied -= 1
 
         if texts:
             # 内置中文黑体（非嵌入，体积只增几十 KB），中英文都能正常显示

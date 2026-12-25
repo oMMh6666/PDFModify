@@ -14,20 +14,24 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from typing import Iterable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPen,
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen,
                            QPixmap, QPolygonF, QTransform)
-from PySide6.QtWidgets import (QFrame, QGraphicsProxyWidget, QGraphicsRectItem, QGraphicsScene,
-                               QGraphicsView, QLineEdit, QPlainTextEdit)
+from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsProxyWidget, QGraphicsRectItem,
+                               QGraphicsScene, QGraphicsView, QLineEdit, QMenu, QPlainTextEdit)
 
 from . import pdfcore
 from .model import Model, PageRef
+from .signature import signature_display_name, sort_signature_paths
 from .pageitem import (MIN_ANNOT_PT, MIN_BOX_PT, Annotation, AnnotationItem, PageItem,
-                       RedactBox, arrow_geometry, norm_angle, rotate_xy)
+                       RedactBox, Signature, SignatureItem, arrow_geometry, norm_angle,
+                       rotate_xy)
 from .render import PixmapCache, bucket_for, render_ref, render_region
+from .textlayout import PageTextLayout, build_page_text_layout, empty_layout
 
 BG = QColor("#17181A")
 ACCENT = QColor("#2F7BF6")
@@ -51,6 +55,8 @@ class Canvas(QGraphicsView):
     annotationsChanged = Signal(int)   # 待应用的标注数（V5.2）
     annotationSelected = Signal(object)  # 选中的标注图元（None = 取消选中），V5.3 编辑
     annotationEdited = Signal()          # 选中标注的颜色/粗细/旋转/文字/几何被修改（V5.3）
+    signaturesChanged = Signal(int)      # 待应用的签名数量（V6.2）
+    signatureCommitted = Signal(int)     # 某个文档已应用签名（doc_id，保存时自动加编辑密码）
     pageDoubleClicked = Signal(str)    # 浏览模式下双击页面（uid）；含表单的文档由主窗口进入填写模式
 
     def __init__(self, model: Model, parent=None) -> None:
@@ -83,6 +89,11 @@ class Canvas(QGraphicsView):
         # 搜索结果高亮：uid -> 显示坐标矩形列表；_search_current = (uid, 该页里第几处)
         self._search_marks: dict[str, list[QRectF]] = {}
         self._search_current: tuple[str, int] | None = None
+        # 页面文字层（V6.1）：(doc_id, page_no, version, rotate) -> PageTextLayout
+        self._text_layouts: dict[tuple[int, int, int, int], PageTextLayout] = {}
+        # 文字选区：{"uid", "anchor", "head", "dragging", "active", "press"}
+        self._text_sel: dict | None = None
+        self._hover_text: bool = False
         self.selected_box: RedactBox | None = None
         self.plain_wheel_zoom_enabled: bool = False
         # 填写表单（V5）：进入模式时按页记一份字段快照（原始值），用户的输入/勾选都算
@@ -111,6 +122,15 @@ class Canvas(QGraphicsView):
         self._annot_drag: dict | None = None
         self._annot_transform: dict | None = None
         self._annot_text: dict | None = None
+        # 签名（V6.2 / V6.3）：待应用的 PNG 签名图（uid -> [Signature]），在浏览模式里调整，点应用才写入
+        self.signatures: dict[str, list[Signature]] = {}
+        self.selected_signature: SignatureItem | None = None
+        # 可用签名图列表（V6.3）：signature 目录里的多张 PNG；只有一张时右键「签名」直接置入
+        self.signature_paths: list[str] = []
+        self.signature_path: str = ""
+        self._signature_pixmaps: dict[str, QPixmap] = {}
+        self._sig_drag: dict | None = None
+        self._sig_transform: dict | None = None
         self._panning: QPoint | None = None
         self._indicator: QGraphicsRectItem | None = None
         self._drop_index = -1
@@ -195,6 +215,7 @@ class Canvas(QGraphicsView):
     # 构建与布局
     # ------------------------------------------------------------------ #
     def rebuild(self) -> None:
+        self._clear_text_selection()
         old = self.items
         self.items = {}
         for ref in self.model.pages:
@@ -218,18 +239,31 @@ class Canvas(QGraphicsView):
         for uid in list(self.annotations):
             if uid not in self.items:
                 del self.annotations[uid]
+        for uid in list(self.signatures):
+            if uid not in self.items:
+                del self.signatures[uid]
+        if self.selected_signature is not None and self.selected_signature.uid not in self.items:
+            self.selected_signature = None
 
         self.selection &= set(self.items)
         if self.current_uid not in self.items:
             self.current_uid = self.model.pages[0].uid if self.model.pages else ""
+        # 丢掉已关闭/已失效页面的文字层缓存
+        live_text_keys = {(r.doc_id, r.page_no, self.model.ref_version(r),
+                           int(r.rotate) % 360) for r in self.model.pages}
+        if self._text_layouts:
+            self._text_layouts = {k: v for k, v in self._text_layouts.items()
+                                  if k in live_text_keys}
         self._sync_boxes()
         self._sync_annotations()
+        self._sync_signatures()
         if self.mode == "form":
             self._sync_form_overlays()
         self.relayout()
         self._apply_selection_to_items()
         self.marksChanged.emit(self.mark_count())
         self.annotationsChanged.emit(self.annotation_count())
+        self.signaturesChanged.emit(self.signature_count())
         self._schedule_render(0)
         self.viewport().update()
 
@@ -340,6 +374,46 @@ class Canvas(QGraphicsView):
         if sel:
             return sel[0]
         return self.model.pages[0] if self.model.pages else None
+
+    def page_for_view_center(self) -> PageItem | None:
+        """当前页面：当前页完整可见时优先当前页；否则取视图中心所在的页，页缝处取最近的一页。"""
+        if not self.items:
+            return None
+        vp_scene = self.mapToScene(self.viewport().rect()).boundingRect()
+        current = self.current_ref()
+        cur_item = self.items.get(current.uid) if current is not None else None
+        if cur_item is not None:
+            cur_rect = cur_item.mapRectToScene(cur_item.page_rect_pt())
+            # 多页并排/整页适配时，用户当前选中的页往往完整可见：此时以当前页为准
+            if vp_scene.contains(cur_rect):
+                return cur_item
+        center = self.mapToScene(self.viewport().rect().center())
+        best: PageItem | None = None
+        best_dist: float | None = None
+        for item in self.items.values():
+            rect = item.mapRectToScene(item.page_rect_pt())
+            if rect.contains(center):
+                return item
+            dx = max(rect.left() - center.x(), 0.0, center.x() - rect.right())
+            dy = max(rect.top() - center.y(), 0.0, center.y() - rect.bottom())
+            dist = dx * dx + dy * dy
+            if best_dist is None or dist < best_dist:
+                best, best_dist = item, dist
+        return best
+
+    def place_signature_centered(self, image_path: str | None = None,
+                                 page: PageItem | None = None) -> bool:
+        """把签名置入“当前页面”（视图中央所在页）的正中央。"""
+        target = page if page is not None else self.page_for_view_center()
+        if target is None:
+            self.statusMessage.emit("请先打开 PDF 再置入签名")
+            return False
+        return self.place_signature_at(target, target.page_rect_pt().center(), image_path)
+
+    def visible_ref(self) -> PageRef | None:
+        """与 page_for_view_center 对应的 PageRef（无页面返回 None）。"""
+        item = self.page_for_view_center()
+        return item.ref if item is not None else None
 
     def select(self, uids: Iterable[str], notify: bool = True) -> None:
         new = {u for u in uids if u in self.items}
@@ -611,6 +685,11 @@ class Canvas(QGraphicsView):
 
     def _on_content_changed(self, doc_id: int, page_no: int) -> None:
         self.cache.drop_page(doc_id, page_no)
+        sel = self._text_sel
+        if sel is not None:
+            ref = self.model.find(sel.get("uid", ""))
+            if ref is not None and ref.doc_id == doc_id and ref.page_no == page_no:
+                self._clear_text_selection()
         for item in self.items.values():
             if item.ref.doc_id == doc_id and item.ref.page_no == page_no:
                 item.reset_pixmap()
@@ -692,6 +771,266 @@ class Canvas(QGraphicsView):
         if inner.contains(view_rect):
             return
         self.centerOn(scene_rect.center())
+
+    # ------------------------------------------------------------------ #
+    # 页面文字选择与复制（V6.1）
+    # ------------------------------------------------------------------ #
+    def _text_layout_for(self, ref: PageRef) -> PageTextLayout:
+        """取一页的文字层（带缓存；版本号/旋转角变化自动失效）。"""
+        key = (ref.doc_id, ref.page_no, self.model.ref_version(ref), int(ref.rotate) % 360)
+        layout = self._text_layouts.get(key)
+        if layout is None:
+            doc = self.model.doc_of(ref)
+            if doc is None:
+                layout = empty_layout()
+            else:
+                pw, ph = self.model.page_size(ref)
+                layout = build_page_text_layout(doc, ref.page_no, ref.rotate, pw, ph)
+            if len(self._text_layouts) > 400:
+                self._text_layouts.clear()
+            self._text_layouts[key] = layout
+        return layout
+
+    def text_layout_for_uid(self, uid: str) -> PageTextLayout | None:
+        ref = self.model.find(uid)
+        if ref is None:
+            return None
+        return self._text_layout_for(ref)
+
+    def _text_hit_at(self, pos: QPoint) -> tuple[PageItem, int] | None:
+        """视口坐标 pos 下压着的字符：返回 (页面图元, 字符全局序号)；没有返回 None。"""
+        page = self._page_of(self.itemAt(pos))
+        if page is None:
+            return None
+        layout = self._text_layout_for(page.ref)
+        if layout.is_empty():
+            return None
+        local = page.mapFromScene(self.mapToScene(pos))
+        index = layout.hit_char(local)
+        if index is None:
+            return None
+        return page, index
+
+    def text_selection_range(self) -> tuple[str, int, int] | None:
+        """当前文字选区 → (uid, 起点, 终点)（含两端）；没有选区返回 None。"""
+        sel = self._text_sel
+        if not sel or sel.get("uid") not in self.items:
+            return None
+        a, b = (sel.get("anchor", 0), sel.get("head", 0))
+        if a > b:
+            a, b = b, a
+        if a < 0:
+            return None
+        return str(sel["uid"]), int(a), int(b)
+
+    def has_text_selection(self) -> bool:
+        return bool(self.selected_text())
+
+    def selected_text(self) -> str:
+        """当前文字选区的纯文字内容（行内原样、跨行换行）。"""
+        sel = self._text_sel
+        if not sel:
+            return ""
+        uid = sel.get("uid")
+        page = self.items.get(uid or "")
+        if page is None:
+            return ""
+        layout = self._text_layout_for(page.ref)
+        if layout.is_empty():
+            return ""
+        a, b = sorted((int(sel.get("anchor", 0)), int(sel.get("head", 0))))
+        return layout.selected_text(a, b)
+
+    def copy_selected_text(self) -> str:
+        """把当前文字选区以**纯文本**写入剪贴板（仅 text/plain，不带 HTML/RTF 等格式）。
+
+        返回复制到的文字；没有选区返回空字符串。
+        """
+        text = self.selected_text()
+        if not text:
+            return ""
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            # setText 只设置 text/plain（Windows 上是 Unicode 文本），不附加 HTML/富文本格式
+            clipboard.setText(text)
+        self.statusMessage.emit(f"已复制 {len(text)} 个字符")
+        return text
+
+    def select_all_text_on_page(self, uid: str) -> bool:
+        """全选某一页的文字。返回是否选中了内容。"""
+        page = self.items.get(uid)
+        if page is None:
+            return False
+        layout = self._text_layout_for(page.ref)
+        if layout.is_empty():
+            return False
+        self._clear_text_selection()
+        self._text_sel = {"uid": uid, "anchor": 0, "head": len(layout.chars) - 1,
+                          "dragging": False, "active": True, "press": QPoint()}
+        page.update()
+        self.statusMessage.emit(f"已选中 {len(layout.chars)} 个字符（Ctrl+C 或右键复制）")
+        return True
+
+    def _clear_text_selection(self, update: bool = True) -> None:
+        sel = self._text_sel
+        if sel is None:
+            return
+        self._text_sel = None
+        if update:
+            page = self.items.get(sel.get("uid", ""))
+            if page is not None:
+                page.update()
+
+    def _begin_text_selection(self, page: PageItem, index: int, pos: QPoint,
+                              extend: bool = False) -> None:
+        """在字符 index 上按下左键：开始新的文字选区（Shift 可延长原有选区）。"""
+        uid = page.ref.uid
+        previous = self._text_sel
+        anchor = index
+        if extend and previous and previous.get("uid") == uid:
+            anchor = int(previous.get("anchor", index))
+        elif previous and previous.get("uid") != uid:
+            self._clear_text_selection()
+        self._text_sel = {
+            "uid": uid, "anchor": anchor, "head": index,
+            "dragging": True, "active": bool(extend and anchor != index),
+            "press": QPoint(pos),
+        }
+        page.update()
+        self._set_cursor(Qt.IBeamCursor)
+        # 让画布拿到键盘焦点，选完直接按 Ctrl+C 就能复制
+        self.setFocus(Qt.MouseFocusReason)
+
+    def _select_text_block_at(self, pos: QPoint) -> bool:
+        """双击文字：选中它所在文本对象（MuPDF 文本块）的全部文字。"""
+        hit = self._text_hit_at(pos)
+        if hit is None:
+            return False
+        page, index = hit
+        layout = self._text_layout_for(page.ref)
+        span = layout.block_range(index)
+        if span is None:
+            return False
+        self._clear_text_selection()
+        self._text_sel = {
+            "uid": page.ref.uid, "anchor": span[0], "head": span[1],
+            "dragging": False, "active": True, "press": QPoint(pos),
+        }
+        page.update()
+        self.setFocus(Qt.MouseFocusReason)
+        count = span[1] - span[0] + 1
+        if count > 0:
+            self.statusMessage.emit(f"已选中 {count} 个字符（Ctrl+C 或右键复制）")
+        return True
+
+    def paint_text_selection(self, painter: QPainter, uid: str) -> None:
+        """PageItem.paint 在画完页面内容之后调用：把文字选区叠在页面上。"""
+        sel = self._text_sel
+        if not sel or sel.get("uid") != uid:
+            return
+        page = self.items.get(uid)
+        if page is None:
+            return
+        layout = self._text_layout_for(page.ref)
+        if layout.is_empty():
+            return
+        a, b = sorted((int(sel.get("anchor", 0)), int(sel.get("head", 0))))
+        rects = layout.selection_rects(a, b)
+        if not rects:
+            return
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(47, 123, 246, 95)))
+        for rect in rects:
+            painter.drawRect(rect)
+        painter.restore()
+
+    def build_browse_context_menu(self, pos: QPoint) -> tuple[QMenu, dict]:
+        """浏览模式右键菜单（拆出来便于自检菜单项可用状态）。"""
+        hit = self._text_hit_at(pos) if self._text_sel is None else None
+        has_sel = bool(self.selected_text())
+        uid = ""
+        if hit is not None:
+            uid = hit[0].ref.uid
+        elif self._text_sel is not None:
+            uid = str(self._text_sel.get("uid", ""))
+        else:
+            page = self._page_of(self.itemAt(pos))
+            if page is not None:
+                uid = page.ref.uid
+        layout = None
+        if uid and uid in self.items:
+            layout = self._text_layout_for(self.items[uid].ref)
+        menu = QMenu(self)
+        act_copy = menu.addAction("复制")
+        act_copy.setShortcut(QKeySequence.Copy)
+        act_copy.setEnabled(has_sel)
+        act_all = menu.addAction("全选本页文字")
+        act_all.setEnabled(bool(layout is not None and not layout.is_empty()))
+        act_clear = menu.addAction("取消选择")
+        act_clear.setEnabled(self._text_sel is not None)
+        menu.addSeparator()
+        sig_paths = self._available_signature_paths()
+        act_sig = menu.addAction("签名")
+        sig_menu: QMenu | None = None
+        sig_items: list[tuple[object, str]] = []
+        if not sig_paths:
+            act_sig.setEnabled(False)
+            act_sig.setToolTip("尚未设置签名：请先在「编辑 → 设置签名...」里添加带透明通道的 PNG")
+        elif len(sig_paths) == 1:
+            act_sig.setToolTip("把签名 PNG 放到鼠标位置")
+        else:
+            # 多张签名：右键「签名」出下级菜单，按 PNG 文件名（去掉 .png）列出
+            sig_menu = QMenu("签名", menu)
+            for path in sig_paths:
+                sub = sig_menu.addAction(signature_display_name(path))
+                sub.setToolTip(path)
+                sig_items.append((sub, path))
+            act_sig.setMenu(sig_menu)
+            act_sig.setToolTip(f"选择要置入的签名（共 {len(sig_paths)} 张）")
+        actions = {"copy": act_copy, "all": act_all, "clear": act_clear,
+                   "signature": act_sig, "signature_menu": sig_menu,
+                   "signature_items": sig_items, "uid": uid}
+        return menu, actions
+
+    def _context_choice(self, chosen, actions: dict, pos: QPoint) -> None:
+        """执行浏览模式右键菜单的选择（拆出来便于自检子菜单动作）。"""
+        if chosen is None:
+            return
+        if chosen is actions.get("copy"):
+            self.copy_selected_text()
+        elif chosen is actions.get("all") and actions.get("uid"):
+            self.select_all_text_on_page(actions["uid"])
+        elif chosen is actions.get("clear"):
+            self._clear_text_selection()
+        else:
+            chosen_path = ""
+            if chosen is actions.get("signature"):
+                paths = self._available_signature_paths()
+                if len(paths) == 1:
+                    chosen_path = paths[0]
+            else:
+                for act, path in actions.get("signature_items", []):
+                    if chosen is act:
+                        chosen_path = path
+                        break
+            if chosen_path:
+                page = self._page_of(self.itemAt(pos))
+                if page is None:
+                    self.statusMessage.emit("请在 PDF 页面内右键使用「签名」")
+                else:
+                    local = page.mapFromScene(self.mapToScene(pos))
+                    self.place_signature_at(page, local, chosen_path)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        if self.mode != "browse":
+            super().contextMenuEvent(event)
+            return
+        pos = event.pos()
+        menu, actions = self.build_browse_context_menu(pos)
+        chosen = menu.exec(event.globalPos())
+        self._context_choice(chosen, actions, pos)
+        event.accept()
 
     # ------------------------------------------------------------------ #
     # 标密框
@@ -1234,6 +1573,416 @@ class Canvas(QGraphicsView):
         return f"已应用标注 {total} 处（{pages} 页，叠加在原内容上方）"
 
     # ------------------------------------------------------------------ #
+    # 签名（V6.2）：浏览模式右键置入带透明通道的 PNG，拖动/缩放/旋转，点应用才写入
+    # ------------------------------------------------------------------ #
+    SIG_MIN_PT = 8.0
+
+    def set_signature_paths(self, paths: Iterable[str]) -> None:
+        """设置可用签名图列表（signature 目录里的 PNG）；空/文件不存在/无法解码的忽略。"""
+        cleaned: list[str] = []
+        for item in paths or []:
+            value = str(item or "")
+            if not value or not os.path.isfile(value) or value in cleaned:
+                continue
+            if QPixmap(value).isNull():
+                continue
+            cleaned.append(value)
+        self.signature_paths = sort_signature_paths(cleaned)
+        self.signature_path = self.signature_paths[0] if self.signature_paths else ""
+        self._signature_pixmaps = {path: QPixmap(path) for path in self.signature_paths}
+        self.viewport().update()
+
+    def set_signature_path(self, path: str) -> None:
+        """兼容旧入口：设置单张签名 PNG；传空字符串清空可用签名列表。"""
+        self.set_signature_paths([path] if path else [])
+
+    def _available_signature_paths(self) -> list[str]:
+        out: list[str] = []
+        for path in list(self.signature_paths) or ([self.signature_path] if self.signature_path else []):
+            if path and os.path.isfile(path) and path not in out:
+                out.append(path)
+        return sort_signature_paths(out)
+
+    def _signature_pixmap_for(self, path: str) -> QPixmap:
+        pixmap = self._signature_pixmaps.get(path)
+        if pixmap is None or pixmap.isNull():
+            pixmap = QPixmap(path)
+            self._signature_pixmaps[path] = pixmap
+        return pixmap
+
+    def signature_available(self) -> bool:
+        return bool(self._available_signature_paths())
+
+    def signature_count(self) -> int:
+        return sum(len(v) for uid, v in self.signatures.items() if uid in self.items)
+
+    def _sync_signatures(self) -> None:
+        removed_selected = False
+        for uid, item in self.items.items():
+            wanted = self.signatures.get(uid, []) if uid in self.items else []
+            items = item.signatures
+            while len(items) > len(wanted):
+                sig_item = items.pop()
+                if sig_item is self.selected_signature:
+                    self.selected_signature = None
+                    removed_selected = True
+                sig_item.setParentItem(None)
+                if sig_item.scene() is not None:
+                    sig_item.scene().removeItem(sig_item)
+                sig_item.deleteLater()
+            for index, sig in enumerate(wanted):
+                if index < len(items):
+                    items[index].set_signature(sig)
+                else:
+                    sig_item = SignatureItem(self, uid, sig, item,
+                                             self._signature_pixmap_for(sig.image_path))
+                    sig_item.setParentItem(item)
+                    sig_item.setZValue(70)
+                    items.append(sig_item)
+                items[index].setVisible(self.mode == "browse")
+        if self.selected_signature is not None and self.selected_signature.uid not in self.items:
+            self.selected_signature = None
+            removed_selected = True
+        if removed_selected:
+            self.viewport().update()
+
+    def _select_signature(self, sig_item: SignatureItem | None) -> None:
+        previous = self.selected_signature
+        if previous is not None and previous is not sig_item:
+            previous.set_selected(False)
+        self.selected_signature = sig_item
+        if sig_item is not None:
+            sig_item.set_selected(True)
+        self.viewport().update()
+
+    def clear_signature_selection(self) -> None:
+        self._sig_drag = None
+        self._sig_transform = None
+        self._select_signature(None)
+        self.viewport().update()
+
+    def _signature_at_scene(self, scene_pos: QPointF) -> SignatureItem | None:
+        for candidate in self.scene().items(scene_pos):
+            if isinstance(candidate, SignatureItem) and candidate.isVisible():
+                return candidate
+        return None
+
+    def place_signature_at(self, page: PageItem, local: QPointF,
+                           image_path: str | None = None) -> bool:
+        """把指定签名 PNG 放到页面本地坐标 local 附近（居中，自动限制在页面内）。"""
+        available = self._available_signature_paths()
+        if image_path is None:
+            if not available:
+                self.statusMessage.emit("尚未设置签名：请在「编辑 → 设置签名...」里添加带透明通道的 PNG")
+                return False
+            image_path = self.signature_path if self.signature_path in available else available[0]
+        image_path = str(image_path or "")
+        if not image_path or not os.path.isfile(image_path):
+            self.statusMessage.emit("签名图片不存在或已被移除，请重新设置签名")
+            return False
+        pixmap = self._signature_pixmap_for(image_path)
+        if pixmap.isNull():
+            self.statusMessage.emit("签名图片无法读取，请重新设置签名")
+            return False
+        bounds = page.page_rect_pt()
+        pw, ph = pixmap.width(), pixmap.height()
+        if pw <= 0 or ph <= 0:
+            return False
+        # 默认宽度占页面宽度约 28%，限制最大宽度/高度，保持原图比例
+        width = min(bounds.width() * 0.28, 260.0)
+        height = width * ph / pw
+        max_h = bounds.height() * 0.25
+        if height > max_h:
+            height = max_h
+            width = height * pw / ph
+        width = max(16.0, min(width, bounds.width()))
+        height = max(16.0, min(height, bounds.height()))
+        cx, cy = local.x(), local.y()
+        x1 = max(bounds.left(), min(cx - width / 2.0, bounds.right() - width))
+        y1 = max(bounds.top(), min(cy - height / 2.0, bounds.bottom() - height))
+        sig = Signature(image_path, x1, y1, x1 + width, y1 + height, 0.0)
+        self._clear_text_selection()
+        self.signatures.setdefault(page.ref.uid, []).append(sig)
+        self._sync_signatures()
+        if page.signatures:
+            self._select_signature(page.signatures[-1])
+        self.signaturesChanged.emit(self.signature_count())
+        self.statusMessage.emit(
+            "已放置签名：拖动移动 · 拖四角/边等比例缩放（按住 Shift 自由缩放）· 拖圆形手柄旋转 · Del 删除 · 点「应用签名」写入")
+        self.viewport().update()
+        return True
+
+    def delete_selected_signature(self) -> bool:
+        self._sig_transform = None
+        self._sig_drag = None
+        sig_item = self.selected_signature
+        if sig_item is None:
+            return False
+        item = self.items.get(sig_item.uid)
+        if item is None:
+            return False
+        try:
+            index = item.signatures.index(sig_item)
+        except ValueError:
+            return False
+        lst = self.signatures.get(sig_item.uid, [])
+        if 0 <= index < len(lst):
+            lst.pop(index)
+        self._select_signature(None)
+        self._sync_signatures()
+        self.signaturesChanged.emit(self.signature_count())
+        self.viewport().update()
+        return True
+
+    def clear_signatures(self) -> None:
+        self._sig_drag = None
+        self._sig_transform = None
+        self.signatures.clear()
+        self._select_signature(None)
+        self._sync_signatures()
+        self.signaturesChanged.emit(0)
+        self.viewport().update()
+
+    def rotate_signatures(self, uids: Iterable[str], delta: int) -> None:
+        """旋转页面时让还没应用的签名一起转过去（中心跟随、朝向 += delta）。"""
+        delta %= 360
+        if delta not in (90, 180, 270):
+            return
+        changed = False
+        for uid in list(uids):
+            sigs = self.signatures.get(uid)
+            ref = self.model.find(uid)
+            if not sigs or ref is None:
+                continue
+            w0, h0 = self.model.display_size(ref)
+
+            def map_point(x: float, y: float) -> tuple[float, float]:
+                if delta == 90:
+                    return h0 - y, x
+                if delta == 180:
+                    return w0 - x, h0 - y
+                return y, w0 - x
+
+            new_sigs: list[Signature] = []
+            for sig in sigs:
+                box = sig.bbox()
+                ncx, ncy = map_point(box.center().x(), box.center().y())
+                ns = sig.clone()
+                ns.x1 = ncx - box.width() / 2.0
+                ns.y1 = ncy - box.height() / 2.0
+                ns.x2 = ncx + box.width() / 2.0
+                ns.y2 = ncy + box.height() / 2.0
+                ns.rotation = norm_angle(float(ns.rotation) + delta)
+                new_sigs.append(ns)
+                changed = True
+            self.signatures[uid] = new_sigs
+        if changed:
+            self._sync_signatures()
+            self.viewport().update()
+
+    def apply_signatures(self) -> str:
+        """把待应用的签名图片写入页面（叠加在内容上方，保留透明），可撤销。"""
+        self._sig_drag = None
+        self._sig_transform = None
+        pending = [r for r in self.model.pages if self.signatures.get(r.uid)]
+        if not pending:
+            return "没有待应用的签名"
+        total = 0
+        pages = 0
+        for ref in pending:
+            specs: list[dict] = []
+            for sig in list(self.signatures.get(ref.uid, [])):
+                x, y, w, h = self._display_to_visual(ref, sig.bbox())
+                piv = sig.pivot()
+                piv_v = self._display_to_visual_point(ref, piv.x(), piv.y())
+                rotation = norm_angle(float(sig.rotation) - float(ref.rotate % 360))
+                specs.append({
+                    "shape": "image",
+                    "image_path": sig.image_path,
+                    "rect": (x, y, x + w, y + h),
+                    "pivot": piv_v,
+                    "rotation": rotation,
+                })
+            applied = self.model.apply_signatures(ref, specs)
+            if applied:
+                total += applied
+                pages += 1
+                self.signatures[ref.uid] = []
+                self.signatureCommitted.emit(int(ref.doc_id))
+        self._select_signature(None)
+        self._sync_signatures()
+        self.signaturesChanged.emit(self.signature_count())
+        self._schedule_render(0)
+        self.viewport().update()
+        if total == 0:
+            return "签名没有应用成功"
+        return f"已应用签名 {total} 处（{pages} 页，叠加在原内容上方）"
+
+    def _commit_signature(self, page: PageItem, item: SignatureItem,
+                          new_sig: Signature) -> None:
+        """把新的签名几何同时写回待应用列表和图元（总是用新对象，避免原地改几何）。"""
+        lst = self.signatures.get(item.uid)
+        if lst is not None:
+            try:
+                index = page.signatures.index(item)
+            except ValueError:
+                index = -1
+            if 0 <= index < len(lst):
+                lst[index] = new_sig
+        item.set_signature(new_sig)
+        self.viewport().update()
+
+    def _drag_signature_move(self, pos: QPoint) -> None:
+        state = self._sig_drag
+        if not state:
+            return
+        page: PageItem = state["page"]
+        local = page.mapFromScene(self.mapToScene(pos))
+        press: QPointF = state["press"]
+        origin: Signature = state["origin"]
+        dx, dy = local.x() - press.x(), local.y() - press.y()
+        bounds = page.page_rect_pt()
+        bbox = origin.visual_bbox()
+        if bbox.width() <= bounds.width():
+            dx = max(bounds.left() - bbox.left(), min(dx, bounds.right() - bbox.right()))
+        else:
+            dx = bounds.center().x() - bbox.center().x()
+        if bbox.height() <= bounds.height():
+            dy = max(bounds.top() - bbox.top(), min(dy, bounds.bottom() - bbox.bottom()))
+        else:
+            dy = bounds.center().y() - bbox.center().y()
+        moved = origin.clone()
+        moved.translate(dx, dy)
+        self._commit_signature(page, state["item"], moved)
+
+    def _aspect_locked_signature_box(self, qx: float, qy: float, handle: str,
+                                     left: float, top: float, right: float, bottom: float,
+                                     rotation: float, page: PageItem) -> tuple[float, float, float, float]:
+        """默认的等比例缩放：四角手柄锚定对角、边手柄锚定对边中点，横纵严格保持原图比例。"""
+        w0 = max(self.SIG_MIN_PT, right - left)
+        h0 = max(self.SIG_MIN_PT, bottom - top)
+        min_scale = max(self.SIG_MIN_PT / w0, self.SIG_MIN_PT / h0)
+        horiz = "e" if "e" in handle else ("w" if "w" in handle else "")
+        vert = "s" if "s" in handle else ("n" if "n" in handle else "")
+        unrotated = abs(norm_angle(rotation)) < 0.01
+        max_scale: float | None = None
+        bounds = page.page_rect_pt() if unrotated else None
+
+        if horiz and vert:
+            # 角手柄：锚定对角；以相对变化更大的轴为准，保证拖任意方向都跟手、不卡死
+            anchor_x = left if horiz == "e" else right
+            anchor_y = top if vert == "s" else bottom
+            want_w = (qx - anchor_x) if horiz == "e" else (anchor_x - qx)
+            want_h = (qy - anchor_y) if vert == "s" else (anchor_y - qy)
+            sx = want_w / w0
+            sy = want_h / h0
+            scale = sx if abs(sx - 1.0) >= abs(sy - 1.0) else sy
+            if bounds is not None:
+                max_w = (bounds.right() - anchor_x) if horiz == "e" else (anchor_x - bounds.left())
+                max_h = (bounds.bottom() - anchor_y) if vert == "s" else (anchor_y - bounds.top())
+                if max_w > 0 and max_h > 0:
+                    max_scale = min(max_w / w0, max_h / h0)
+            scale = max(min_scale, scale)
+            if max_scale is not None:
+                scale = min(scale, max(min_scale, max_scale))
+            nw, nh = w0 * scale, h0 * scale
+            nl = anchor_x if horiz == "e" else anchor_x - nw
+            nt = anchor_y if vert == "s" else anchor_y - nh
+            return nl, nt, nl + nw, nt + nh
+        if horiz:
+            # 左右边手柄：对边固定，竖直方向围绕中心线等比例长高/变矮
+            anchor_x = left if horiz == "e" else right
+            cy = (top + bottom) / 2.0
+            want_w = (qx - anchor_x) if horiz == "e" else (anchor_x - qx)
+            scale = want_w / w0
+            if bounds is not None:
+                max_w = (bounds.right() - anchor_x) if horiz == "e" else (anchor_x - bounds.left())
+                max_h = 2.0 * min(cy - bounds.top(), bounds.bottom() - cy)
+                if max_w > 0 and max_h > 0:
+                    max_scale = min(max_w / w0, max_h / h0)
+            scale = max(min_scale, scale)
+            if max_scale is not None:
+                scale = min(scale, max(min_scale, max_scale))
+            nw, nh = w0 * scale, h0 * scale
+            nl = anchor_x if horiz == "e" else anchor_x - nw
+            nt = cy - nh / 2.0
+            return nl, nt, nl + nw, nt + nh
+        # 上下边手柄：对边固定，水平方向围绕中心线等比例变宽/变窄
+        anchor_y = top if vert == "s" else bottom
+        cx = (left + right) / 2.0
+        want_h = (qy - anchor_y) if vert == "s" else (anchor_y - qy)
+        scale = want_h / h0
+        if bounds is not None:
+            max_h = (bounds.bottom() - anchor_y) if vert == "s" else (anchor_y - bounds.top())
+            max_w = 2.0 * min(cx - bounds.left(), bounds.right() - cx)
+            if max_w > 0 and max_h > 0:
+                max_scale = min(max_w / w0, max_h / h0)
+        scale = max(min_scale, scale)
+        if max_scale is not None:
+            scale = min(scale, max(min_scale, max_scale))
+        nw, nh = w0 * scale, h0 * scale
+        nt = anchor_y if vert == "s" else anchor_y - nh
+        nl = cx - nw / 2.0
+        return nl, nt, nl + nw, nt + nh
+
+    def _drag_signature_transform(self, pos: QPoint, free: bool = False) -> None:
+        state = self._sig_transform
+        if not state:
+            return
+        page: PageItem = state["page"]
+        local = page.mapFromScene(self.mapToScene(pos))
+        kind = state["kind"]
+        item: SignatureItem = state["item"]
+        origin: Signature = state["origin"]
+        new_sig = origin.clone()
+        if kind == "rotate":
+            piv: QPointF = state["pivot"]
+            angle = math.degrees(math.atan2(local.y() - piv.y(), local.x() - piv.x()))
+            new_sig.rotation = norm_angle(origin.rotation + angle - state["start_angle"])
+        else:
+            c = origin.pivot()
+            th = origin.rotation
+            qx, qy = rotate_xy(local.x(), local.y(), c.x(), c.y(), -th)
+            b = origin.bbox()
+            left, top, right, bottom = b.left(), b.top(), b.right(), b.bottom()
+            unrotated = abs(norm_angle(th)) < 0.01
+            if unrotated:
+                bounds = page.page_rect_pt()
+                qx = max(bounds.left(), min(qx, bounds.right()))
+                qy = max(bounds.top(), min(qy, bounds.bottom()))
+            handle = state["handle"]
+            if not free:
+                # 默认锁横纵比例；按住 Shift 时才走下面的自由缩放分支
+                left, top, right, bottom = self._aspect_locked_signature_box(
+                    qx, qy, handle, left, top, right, bottom, th, page)
+            else:
+                if "w" in handle:
+                    left = min(qx, right - self.SIG_MIN_PT)
+                if "e" in handle:
+                    right = max(qx, left + self.SIG_MIN_PT)
+                if "n" in handle:
+                    top = min(qy, bottom - self.SIG_MIN_PT)
+                if "s" in handle:
+                    bottom = max(qy, top + self.SIG_MIN_PT)
+                if unrotated:
+                    bounds = page.page_rect_pt()
+                    if left < bounds.left():
+                        left = bounds.left()
+                    if right > bounds.right():
+                        right = bounds.right()
+                    if top < bounds.top():
+                        top = bounds.top()
+                    if bottom > bounds.bottom():
+                        bottom = bounds.bottom()
+            w = max(self.SIG_MIN_PT, right - left)
+            h = max(self.SIG_MIN_PT, bottom - top)
+            ncx, ncy = rotate_xy((left + right) / 2.0, (top + bottom) / 2.0,
+                                 c.x(), c.y(), th)
+            new_sig.x1, new_sig.y1 = ncx - w / 2.0, ncy - h / 2.0
+            new_sig.x2, new_sig.y2 = ncx + w / 2.0, ncy + h / 2.0
+        self._commit_signature(page, item, new_sig)
+
+    # ------------------------------------------------------------------ #
     # 模式
     # ------------------------------------------------------------------ #
     def set_mode(self, mode: str, focus_uid: str | None = None) -> None:
@@ -1244,6 +1993,10 @@ class Canvas(QGraphicsView):
                 self.ensure_visible(focus_uid)
             return
         previous = self.mode
+        if mode != "browse":
+            # 文字选区只在浏览模式有效；进入涂黑/标注/填写前清掉
+            self._clear_text_selection()
+            self._hover_text = False
         if previous == "form":
             self._clear_form_overlays()
         if previous == "annot":
@@ -1252,6 +2005,10 @@ class Canvas(QGraphicsView):
             self._annot_drag = None
             self._annot_transform = None
             self._select_annotation(None)
+        if mode != "browse":
+            self._sig_drag = None
+            self._sig_transform = None
+            self._select_signature(None)
         self.mode = mode
         if mode == "redact":
             uid = focus_uid or self.current_uid
@@ -1294,6 +2051,7 @@ class Canvas(QGraphicsView):
             self._sync_boxes()
             self._sync_annotations()
             self._set_cursor(Qt.ArrowCursor)
+        self._sync_signatures()
         self._vis = None
         self.modeChanged.emit(self.mode)
         self.viewport().update()
@@ -1860,6 +2618,7 @@ class Canvas(QGraphicsView):
         if self.mode == "browse":
             uid = self._checkbox_at(pos)
             if uid:
+                self._clear_text_selection()
                 self.toggle_select(uid)
                 event.accept()
                 return
@@ -1980,6 +2739,62 @@ class Canvas(QGraphicsView):
         if page is not None:
             uid = page.ref.uid
             modifiers = event.modifiers()
+            scene_pos = self.mapToScene(pos)
+            # 签名优先：先判选中签名的手柄（旋转/缩放），再判签名整体拖动，
+            # 最后才轮到下方文字的 I 形光标拖选。
+            selected_sig = self.selected_signature
+            if selected_sig is not None and selected_sig.uid in self.items:
+                sel_page = self.items[selected_sig.uid]
+                sel_local = sel_page.mapFromScene(scene_pos)
+                handle = selected_sig.hit_handle(sel_local, self.zoom)
+                if handle:
+                    sig = selected_sig.signature()
+                    origin = sig.clone()
+                    if handle == "rotate":
+                        piv = origin.pivot()
+                        start = math.degrees(math.atan2(sel_local.y() - piv.y(),
+                                                       sel_local.x() - piv.x()))
+                        self._sig_transform = {
+                            "kind": "rotate", "item": selected_sig, "sig": sig,
+                            "origin": origin, "pivot": QPointF(piv),
+                            "start_angle": start, "page": sel_page,
+                        }
+                    else:
+                        self._sig_transform = {
+                            "kind": "resize", "item": selected_sig, "sig": sig,
+                            "origin": origin, "handle": handle, "page": sel_page,
+                        }
+                    self.viewport().update()
+                    event.accept()
+                    return
+            sig_hit = self._signature_at_scene(scene_pos)
+            if sig_hit is not None:
+                self._clear_text_selection()
+                self._select_signature(sig_hit)
+                sig_page = self._page_of(sig_hit)
+                if sig_page is not None:
+                    self._sig_drag = {
+                        "item": sig_hit, "sig": sig_hit.signature(),
+                        "origin": sig_hit.signature().clone(),
+                        "press": sig_page.mapFromScene(scene_pos), "page": sig_page,
+                    }
+                    self._set_cursor(Qt.SizeAllCursor)
+                event.accept()
+                return
+            if self.selected_signature is not None:
+                self._select_signature(None)
+            # V6.1：按在文字上 → 开始拖选文字（Ctrl 按下时仍保留"加选页面"的老含义）
+            if not (modifiers & Qt.ControlModifier):
+                local = page.mapFromScene(scene_pos)
+                layout = self._text_layout_for(page.ref)
+                hit_index = layout.hit_char(local) if not layout.is_empty() else None
+                if hit_index is not None:
+                    self._begin_text_selection(page, hit_index, pos,
+                                               extend=bool(modifiers & Qt.ShiftModifier))
+                    event.accept()
+                    return
+            # 按在页面非文字区域：清掉旧文字选区，页面选择/拖动逻辑照旧
+            self._clear_text_selection()
             if modifiers & Qt.ControlModifier:
                 self.toggle_select(uid)
             elif modifiers & Qt.ShiftModifier:
@@ -1995,6 +2810,7 @@ class Canvas(QGraphicsView):
             event.accept()
             return
 
+        self._clear_text_selection()
         if not (event.modifiers() & Qt.ControlModifier):
             self.select([])
         self._band = {"press": pos, "rect": QRect(pos, pos), "base": set(self.selection)}
@@ -2008,6 +2824,38 @@ class Canvas(QGraphicsView):
             self._panning = pos
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+
+        if self._sig_transform is not None:
+            self._drag_signature_transform(
+                pos, free=bool(event.modifiers() & Qt.ShiftModifier))
+            event.accept()
+            return
+        if self._sig_drag is not None:
+            self._drag_signature_move(pos)
+            event.accept()
+            return
+
+        if self._text_sel is not None and self._text_sel.get("dragging"):
+            state = self._text_sel
+            page = self.items.get(state.get("uid", ""))
+            if page is None:
+                self._text_sel = None
+                event.accept()
+                return
+            if not state.get("active"):
+                if (pos - state["press"]).manhattanLength() < 3:
+                    event.accept()
+                    return
+                state["active"] = True
+            local = page.mapFromScene(self.mapToScene(pos))
+            layout = self._text_layout_for(page.ref)
+            head = layout.nearest_char(local)
+            if head is not None and head != state.get("head"):
+                state["head"] = head
+                page.update()
+            self._set_cursor(Qt.IBeamCursor)
             event.accept()
             return
 
@@ -2183,20 +3031,56 @@ class Canvas(QGraphicsView):
         self._set_cursor(Qt.CrossCursor)
 
     def _update_hover_check(self, pos: QPoint) -> None:
-        """勾选框悬停高亮（只在浏览态、没在拖东西时算）。"""
-        if self.mode != "browse" or self._drag or self._band or self._panning:
+        """浏览态悬停：签名手柄/签名 > 勾选框手形 > 文字 I 形光标 > 标准箭头。"""
+        dragging_text = bool(self._text_sel and self._text_sel.get("dragging"))
+        busy = bool(self._drag or self._band or self._panning or dragging_text
+                    or self._sig_drag or self._sig_transform)
+        sig_cursor = None
+        if self.mode == "browse" and not busy:
+            scene_pos = self.mapToScene(pos)
+            sel = self.selected_signature
+            if sel is not None and sel.uid in self.items:
+                page = self.items[sel.uid]
+                handle = sel.hit_handle(page.mapFromScene(scene_pos), self.zoom)
+                if handle:
+                    if handle == "rotate":
+                        sig_cursor = Qt.PointingHandCursor
+                    elif handle in ("n", "s"):
+                        sig_cursor = Qt.SizeVerCursor
+                    elif handle in ("e", "w"):
+                        sig_cursor = Qt.SizeHorCursor
+                    elif handle in ("nw", "se"):
+                        sig_cursor = Qt.SizeFDiagCursor
+                    else:
+                        sig_cursor = Qt.SizeBDiagCursor
+            if sig_cursor is None and self._signature_at_scene(scene_pos) is not None:
+                sig_cursor = Qt.SizeAllCursor
+        if self.mode != "browse" or busy or sig_cursor is not None:
             uid = None
+            over_text = False
         else:
             uid = self._checkbox_at(pos)
-        if uid != self._hover_check:
-            self._hover_check = uid
-            if self.mode == "browse":
-                self._set_cursor(Qt.PointingHandCursor if uid else Qt.ArrowCursor)
+            over_text = False if uid else (self._text_hit_at(pos) is not None)
+        changed = (uid != self._hover_check) or (over_text != self._hover_text)
+        self._hover_check = uid
+        self._hover_text = over_text
+        if self.mode == "browse":
+            if sig_cursor is not None:
+                shape = sig_cursor
+            elif uid:
+                shape = Qt.PointingHandCursor
+            elif over_text:
+                shape = Qt.IBeamCursor
+            else:
+                shape = Qt.ArrowCursor
+            self._set_cursor(shape)
+        if changed:
             self.viewport().update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        if self._hover_check is not None:
+        if self._hover_check is not None or self._hover_text:
             self._hover_check = None
+            self._hover_text = False
             self.viewport().update()
         if self._panning is None and self._drag is None:
             self._set_cursor(self._mode_cursor())
@@ -2214,6 +3098,35 @@ class Canvas(QGraphicsView):
             self._panning = None
             self._set_cursor(self._mode_cursor())
             self._hover_check = None       # 重新判定悬停，光标该是手就还是手
+            self._update_hover_check(event.position().toPoint())
+            event.accept()
+            return
+
+        if self._sig_transform is not None:
+            self._sig_transform = None
+            self.signaturesChanged.emit(self.signature_count())
+            self.viewport().update()
+            event.accept()
+            return
+
+        if self._sig_drag is not None:
+            self._sig_drag = None
+            self._set_cursor(Qt.ArrowCursor)
+            self.viewport().update()
+            event.accept()
+            return
+
+        if self._text_sel is not None and self._text_sel.get("dragging"):
+            state = self._text_sel
+            state["dragging"] = False
+            page = self.items.get(state.get("uid", ""))
+            # 点一下文字（没拖动）也保留这一个字符的选区；拖动则保留拖出的范围
+            count = len(self.selected_text())
+            if not count:
+                self._clear_text_selection()
+            elif page is not None:
+                self.statusMessage.emit(f"已选中 {count} 个字符（Ctrl+C 或右键复制）")
+                page.update()
             self._update_hover_check(event.position().toPoint())
             event.accept()
             return
@@ -2322,6 +3235,18 @@ class Canvas(QGraphicsView):
                     event.accept()
                     return
         if event.button() == Qt.LeftButton and self.mode == "browse":
+            # 双击签名只选中它，不要把下层文字选出来
+            sig_hit = self._signature_at_scene(self.mapToScene(event.position().toPoint()))
+            if sig_hit is not None:
+                self._clear_text_selection()
+                self._select_signature(sig_hit)
+                event.accept()
+                return
+            # V6.1：双击文字 → 选中它所在文本对象（整段/整块）的全部文字，
+            # 交给画布处理，不再触发「双击进入填写表单」。
+            if self._select_text_block_at(event.position().toPoint()):
+                event.accept()
+                return
             # 注意 self.items 是画布的 uid→PageItem 字典，不能调 QGraphicsView.items()
             scene_pos = self.mapToScene(event.position().toPoint())
             for hit in self.scene().items(scene_pos):
@@ -2531,6 +3456,25 @@ class Canvas(QGraphicsView):
     # 键盘
     # ------------------------------------------------------------------ #
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        # V6.1：浏览模式下 Ctrl+C / Ctrl+Insert 复制选中的页面文字（仅纯文本）
+        if (self.mode == "browse" and event.key() in (Qt.Key_C, Qt.Key_Insert)
+                and (event.modifiers() & Qt.ControlModifier)):
+            if self.copy_selected_text():
+                event.accept()
+                return
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.mode == "browse":
+            if self.delete_selected_signature():
+                event.accept()
+                return
+        if event.key() == Qt.Key_Escape and self.mode == "browse":
+            if self.selected_signature is not None:
+                self.clear_signature_selection()
+                event.accept()
+                return
+            if self._text_sel is not None:
+                self._clear_text_selection()
+                event.accept()
+                return
         if self.mode == "redact" and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             if self.delete_selected_box():
                 event.accept()

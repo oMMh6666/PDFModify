@@ -45,6 +45,14 @@ DEFAULTS: dict[str, Any] = {
     "annot_shape": ANNOT_DEFAULT_SHAPE,
     "annot_color": ANNOT_DEFAULT_COLOR,
     "annot_width": ANNOT_DEFAULT_WIDTH,
+    # 签名（V6.2）：上次选择的带透明通道 PNG 签名图片路径
+    "signature_path": "",
+    # 打印预览（V6）：上次用的纸张 / 方向 / 页边距 / 缩放 / 份数
+    "print_paper": "A4",
+    "print_orientation": "portrait",
+    "print_margin_mm": 10.0,
+    "print_scale": "fit",
+    "print_copies": 1,
 }
 
 

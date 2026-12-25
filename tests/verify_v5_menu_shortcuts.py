@@ -94,7 +94,7 @@ def main() -> int:
     check("工具栏仍按顺序包含 提取 / 拼版 / 拆页 三个按钮",
           all(a in bar_actions for a in (win.act_extract, win.act_nup, win.act_split))
           and bar_texts == ["打开", "保存", "打印", "查找", "删页", "提取", "拼版", "拆页",
-                            "填表", "涂黑", "标注", "左转", "右转", "缩小", "放大", "适合"],
+                            "填表", "涂黑", "标注", "签名", "左转", "右转", "适合"],
           str(bar_texts))
     check("动作完整名称不变：提取选中页 / 拼版 / 拆分页面",
           (win.act_extract.text(), win.act_nup.text(), win.act_split.text())

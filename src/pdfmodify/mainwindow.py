@@ -3,26 +3,31 @@
 from __future__ import annotations
 
 import os
+import secrets
+import string
 import traceback
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import (QAction, QColor, QKeySequence, QPainter, QPixmap, QTransform)
-from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
+from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSlider, QToolBar, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+                               QMessageBox, QPlainTextEdit, QPushButton, QSlider, QToolBar,
+                               QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
 from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
 from .canvas import Canvas
-from .dialogs import NupDialog, PasswordDialog, SaveDialog, SplitDialog
+from .dialogs import (NupDialog, PasswordDialog, SaveDialog, SignatureDialog, SplitDialog,
+                      signature_preview_pixmap)
 from .icons import app_icon, make_icon
 from .model import Model
 from .paths import native_path
-from .render import pixmap_to_qimage
+from .printpreview import PrintError, PrintPreviewDialog, print_refs
 from .search import SearchEngine
 from .settings import (ANNOT_COLORS, ANNOT_DEFAULT_COLOR, ANNOT_DEFAULT_SHAPE,
                        ANNOT_DEFAULT_WIDTH, ANNOT_SHAPES, ANNOT_WIDTH_MAX, ANNOT_WIDTH_MIN, Settings)
+from .signature import (import_signature_png, list_signature_files, signature_display_name,
+                        sort_signature_paths, validate_signature_png)
 from .theme import apply_palette, system_theme
 
 
@@ -41,6 +46,9 @@ class MainWindow(QMainWindow):
         self._saved_path: str = ""
         self._edit_count = 0
         self._baseline = 0
+        # 签名（V6.2）：置入过签名的文档集合；保存时自动补上编辑密码并随 PDF 写入
+        self._signed_docs: set[int] = set()
+        self._signature_edit_pw: str = ""
         self._ask_on_close = True
         self._pending_center = False
         self._screen_hooked = False
@@ -49,6 +57,10 @@ class MainWindow(QMainWindow):
         self._toolbar_busy = False
         self._toolbar_layout_pending = False
         self._toolbar_icon_only_actions: tuple[QAction, ...] = ()
+        self._sig_toolbar_menu: QMenu | None = None
+        self._sig_toolbar_combo: QComboBox | None = None
+        self._sig_toolbar_paths: list[str] = []
+        self._sig_button: QToolButton | None = None
         self._templates = templates.load_templates()
         self._icon_map: dict[QAction, str] = {}
         self.search_engine = SearchEngine(self.model)
@@ -80,6 +92,7 @@ class MainWindow(QMainWindow):
         self.canvas.plain_wheel_zoom_enabled = bool(settings.get("plain_wheel_zoom"))
         self.canvas.set_annotation_style(shape=self._annot_shape, color=self._annot_color,
                                          width=self._annot_width)
+        self.canvas.set_signature_paths(self._load_signature_library())
 
         central = QWidget(self)
         layout = QVBoxLayout(central)
@@ -97,6 +110,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.annot_edit_bar)
         self.form_bar = self._build_form_bar()
         layout.addWidget(self.form_bar)
+        self.signature_bar = self._build_signature_bar()
+        layout.addWidget(self.signature_bar)
         self._form_total = 0
         layout.addWidget(self.canvas, 1)
         self.setCentralWidget(central)
@@ -124,6 +139,8 @@ class MainWindow(QMainWindow):
         self.canvas.annotationsChanged.connect(self._on_annotations_changed)
         self.canvas.annotationSelected.connect(self._on_annotation_selected)
         self.canvas.annotationEdited.connect(self._on_annotation_edited)
+        self.canvas.signaturesChanged.connect(self._on_signatures_changed)
+        self.canvas.signatureCommitted.connect(self._on_signature_committed)
         self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
@@ -137,8 +154,10 @@ class MainWindow(QMainWindow):
         self.annot_bar.setVisible(False)
         self.annot_edit_bar.setVisible(False)
         self.form_bar.setVisible(False)
+        self.signature_bar.setVisible(False)
         self.canvas.apply_theme(self.theme_name)
         self._on_annotations_changed(0)
+        self._on_signatures_changed(0)
         self._refresh_actions()
         self._update_status()
         QTimer.singleShot(0, lambda: self.canvas.setFocus())
@@ -578,6 +597,39 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_form_leave)
         return bar
 
+    def _build_signature_bar(self) -> QFrame:
+        """置入签名后出现的签名条（V6.2）：不占工具栏位置，只负责调整/清除/应用签名。"""
+        bar = QFrame(self)
+        bar.setObjectName("signatureBar")
+        bar.setFixedHeight(46)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(10)
+
+        self.signature_label = QLabel("签名 · 待应用 0 处")
+        self.signature_label.setStyleSheet("font-weight:600; color:#4D9BFF;")
+        layout.addWidget(self.signature_label)
+
+        hint = QLabel("拖动移动 · 拖四角/边等比例缩放（Shift 自由）· 拖圆形手柄旋转 · Del 删除选中 · 点「应用签名」才写入 PDF")
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+        layout.addStretch(1)
+
+        self.btn_clear_signatures = QPushButton("清除签名")
+        self.btn_clear_signatures.setToolTip("放弃还没应用的签名，不写入 PDF")
+        self.btn_clear_signatures.setStyleSheet("padding: 4px 8px;")
+        self.btn_clear_signatures.clicked.connect(self._clear_signatures)
+        layout.addWidget(self.btn_clear_signatures)
+
+        self.btn_signature_apply = QPushButton("应用签名")
+        self.btn_signature_apply.setObjectName("primary")
+        self.btn_signature_apply.setStyleSheet("padding: 4px 10px;")
+        self.btn_signature_apply.setToolTip("把签名图片叠加到 PDF 页面上方（保留透明背景）；之后可用 Ctrl+Z 撤销。"
+                                            "置入过签名的文件保存时会自动加上编辑密码")
+        self.btn_signature_apply.clicked.connect(self._apply_signatures)
+        layout.addWidget(self.btn_signature_apply)
+        return bar
+
     def _build_actions(self) -> None:
         self.act_open = QAction("打开", self)
         self.act_open.setShortcut(QKeySequence.Open)
@@ -594,7 +646,7 @@ class MainWindow(QMainWindow):
 
         self.act_print = QAction("打印", self)
         self.act_print.setShortcut(QKeySequence.Print)
-        self.act_print.setToolTip("打印当前选中页（未选中则打印全部）")
+        self.act_print.setToolTip("打印预览（Ctrl+P）：先看纸面效果，再选打印机、范围、纸张与缩放")
         self.act_print.triggered.connect(self.print_pages)
 
         self.act_extract = QAction("提取选中页", self)
@@ -654,6 +706,16 @@ class MainWindow(QMainWindow):
         self.act_annot.setToolTip("标注（工具栏或 编辑 菜单进入）：矩形/椭圆/箭头/文本浮在页面之上，不改原 PDF 内容")
         self.act_annot.toggled.connect(self._set_annot_mode)
 
+        # V6.4：工具栏「签名」栏——无签名提示设置；唯一签名直接居中置入；多签名弹出带缩略图的下拉框
+        self.act_signature = QAction("签名", self)
+        self.act_signature.setIconText("签名")
+        self.act_signature.setToolTip("签名（工具栏）：把签名居中放到当前页面；未设置时先去菜单「编辑」最下方「设置签名...」添加 PNG")
+        self.act_signature.triggered.connect(self._on_toolbar_signature_triggered)
+
+        self.act_set_signature = QAction("设置签名...", self)
+        self.act_set_signature.setToolTip("管理签名图片：添加多张带透明通道的 PNG 到程序目录 signature 文件夹，右键「签名」选择置入")
+        self.act_set_signature.triggered.connect(self.choose_signature)
+
         self.act_find = QAction("查找", self)
         self.act_find.setShortcut(QKeySequence.Find)
         self.act_find.triggered.connect(self.open_search)
@@ -702,6 +764,7 @@ class MainWindow(QMainWindow):
                           (self.act_split, "split"),
                           (self.act_extract, "extract"), (self.act_form, "form"),
                           (self.act_redact, "redact"), (self.act_annot, "annot"),
+                          (self.act_signature, "sign"),
                           (self.act_find, "find"),
                           (self.act_undo, "undo"), (self.act_redo, "redo"),
                           (self.act_zoom_in, "zoom_in"), (self.act_zoom_out, "zoom_out"),
@@ -714,7 +777,7 @@ class MainWindow(QMainWindow):
             self.act_open: "打开 PDF（Ctrl+O）——替换当前文档；要多个文件拼在一起请拖入",
             self.act_save: "保存/导出为新的 PDF（Ctrl+S）——可加打开密钥与编辑密钥",
             self.act_close_doc: "关闭当前文档（Ctrl+W），回到空白状态",
-            self.act_print: "打印（Ctrl+P）：选中页打印，未选中则打印全部",
+            self.act_print: "打印（Ctrl+P）：打开打印预览，确认范围/纸张/方向/边距后再打印",
             self.act_rot_left: "左转 90°（Ctrl+Shift+R）",
             self.act_rot_right: "右转 90°（Ctrl+R）",
             self.act_delete: "删除选中页（Del）",
@@ -725,6 +788,8 @@ class MainWindow(QMainWindow):
             self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
             self.act_annot: "标注：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
+            self.act_signature: "签名：把签名图片居中放到当前页面；唯一签名直接置入，多个签名弹出缩略图下拉框；未设置时请到「编辑」最下方「设置签名...」添加",
+            self.act_set_signature: "设置签名：添加/管理多张带透明通道的 PNG（保存在程序目录 signature 文件夹），之后在浏览页面右键菜单最下方「签名」选择置入",
             self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
             self.act_undo: "撤销（Ctrl+Z）",
             self.act_redo: "重做（Ctrl+Y）",
@@ -747,8 +812,9 @@ class MainWindow(QMainWindow):
         ("act_open", "打开"), ("act_save", "保存"), ("act_print", "打印"),
         ("act_find", "查找"), ("act_delete", "删页"), ("act_extract", "提取"),
         ("act_nup", "拼版"), ("act_split", "拆页"), ("act_form", "填表"),
-        ("act_redact", "涂黑"), ("act_annot", "标注"), ("act_rot_left", "左转"), ("act_rot_right", "右转"),
-        ("act_zoom_out", "缩小"), ("act_zoom_in", "放大"), ("act_fit_page", "适合"),
+        ("act_redact", "涂黑"), ("act_annot", "标注"), ("act_signature", "签名"),
+        ("act_rot_left", "左转"), ("act_rot_right", "右转"),
+        ("act_fit_page", "适合"),
     )
 
     def _build_toolbar(self) -> None:
@@ -782,19 +848,122 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_redact)
         bar.addAction(self.act_annot)
         bar.addSeparator()
+        # 单独一栏：签名（功能与浏览页面右键「签名」一致，置入当前页居中）
+        bar.addAction(self.act_signature)
+        bar.addSeparator()
         bar.addAction(self.act_rot_left)
         bar.addAction(self.act_rot_right)
         bar.addSeparator()
-        bar.addAction(self.act_zoom_out)
-        bar.addAction(self.act_zoom_in)
+        # 缩放按钮只保留「适合」：缩小/放大仍保留在 视图 菜单和 Ctrl+- / Ctrl+= 快捷键里
         bar.addAction(self.act_fit_page)
 
         # 兼容旧字段；现在没有单独强制纯图标的按钮，全部是图标+下方文字。
         self._toolbar_icon_only_actions = ()
+        # 按签名数量刷新工具栏签名按钮：唯一签名直接置入，多签名点击弹出带缩略图的下拉框
+        self._rebuild_signature_toolbar()
         # 窗口被拖到极窄（低于最小常用宽度）时才退回纯图标避免 » 溢出；
         # 常见 100%~200% 缩放下（逻辑宽 ≥ 960）都能完整显示图标+文字。
         bar.installEventFilter(self)
         self._schedule_toolbar_layout()
+
+    # ------------------------------------------------------------------ #
+    # 工具栏「签名」按钮（V6.4）
+    # ------------------------------------------------------------------ #
+    def _rebuild_signature_toolbar(self) -> None:
+        """按当前签名库刷新工具栏签名按钮：0/1 张直接触发，多张点击弹出带缩略图组合框的下拉菜单。"""
+        bar = self.toolbar
+        if bar is None:
+            return
+        btn = bar.widgetForAction(self.act_signature)
+        if not isinstance(btn, QToolButton):
+            return
+        if btn is not self._sig_button:
+            if self._sig_button is not None:
+                self._sig_button.removeEventFilter(self)
+            self._sig_button = btn
+            btn.installEventFilter(self)
+        old_menu = self._sig_toolbar_menu
+        self._sig_toolbar_menu = None
+        self._sig_toolbar_combo = None
+        paths_list = sort_signature_paths(list(self.canvas.signature_paths))
+        self._sig_toolbar_paths = paths_list
+        if len(paths_list) >= 2:
+            menu = QMenu(btn)
+            menu.setObjectName("signatureToolMenu")
+            holder = QWidget(menu)
+            holder.setObjectName("signatureToolHolder")
+            holder.setMinimumWidth(300)
+            holder.setStyleSheet("QWidget#signatureToolHolder { background: transparent; }")
+            lay = QVBoxLayout(holder)
+            lay.setContentsMargins(10, 8, 10, 8)
+            lay.setSpacing(6)
+            title = QLabel("选择签名（置入当前页居中）", holder)
+            title.setObjectName("hint")
+            lay.addWidget(title)
+            combo = QComboBox(holder)
+            combo.setObjectName("signatureToolCombo")
+            combo.setIconSize(QSize(112, 40))
+            combo.setMinimumWidth(276)
+            combo.setMaxVisibleItems(10)
+            for path in paths_list:
+                combo.addItem(QIcon(signature_preview_pixmap(path, 112, 40)),
+                              signature_display_name(path), path)
+            combo.activated.connect(self._on_toolbar_signature_combo_activated)
+            lay.addWidget(combo)
+            widget_action = QWidgetAction(menu)
+            widget_action.setDefaultWidget(holder)
+            menu.addAction(widget_action)
+            self._sig_toolbar_menu = menu
+            self._sig_toolbar_combo = combo
+        if old_menu is not None and old_menu is not self._sig_toolbar_menu:
+            old_menu.close()
+            old_menu.deleteLater()
+
+    def _show_signature_toolbar_menu(self) -> None:
+        if self._sig_toolbar_menu is None and len(self.canvas.signature_paths) >= 2:
+            self._rebuild_signature_toolbar()
+        menu = self._sig_toolbar_menu
+        btn = self._sig_button
+        if menu is None or btn is None:
+            return
+        menu.popup(btn.mapToGlobal(QPoint(0, btn.height())))
+
+    def _signature_setup_hint(self) -> None:
+        text = ("尚未设置签名。\n请到菜单「编辑」最下方点击「设置签名...」"
+                "添加带透明通道的 PNG 签名图片。")
+        self._flash("尚未设置签名：请到菜单「编辑」最下方「设置签名...」设置签名")
+        QMessageBox.information(self, "还没有设置签名", text)
+
+    def _on_toolbar_signature_triggered(self, _checked: bool = False) -> None:
+        """工具栏「签名」按钮：无签名给设置提示；唯一签名直接居中置入当前页。"""
+        paths = list(self.canvas.signature_paths)
+        if not paths:
+            self._signature_setup_hint()
+            return
+        if len(paths) == 1:
+            self._place_signature_centered(paths[0])
+            return
+        # 多签名：弹出带缩略图 combobox 的下拉层
+        self._show_signature_toolbar_menu()
+
+    def _on_toolbar_signature_combo_activated(self, index: int) -> None:
+        combo = self._sig_toolbar_combo
+        menu = self._sig_toolbar_menu
+        path = ""
+        if combo is not None:
+            path = str(combo.itemData(index) or "")
+        if not path and 0 <= index < len(self._sig_toolbar_paths):
+            path = self._sig_toolbar_paths[index]
+        if menu is not None:
+            menu.close()
+        if path:
+            self._place_signature_centered(path)
+
+    def _place_signature_centered(self, image_path: str) -> None:
+        if not self.model.pages:
+            self._flash("请先打开 PDF 再置入签名")
+            return
+        self.canvas.place_signature_centered(image_path)
 
     def _schedule_toolbar_layout(self) -> None:
         if self._toolbar_layout_pending:
@@ -868,6 +1037,8 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.act_delete)
         edit_menu.addAction(self.act_rot_left)
         edit_menu.addAction(self.act_rot_right)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.act_set_signature)
 
         view_menu = menubar.addMenu("视图")
         view_menu.addAction(self.act_zoom_in)
@@ -912,6 +1083,8 @@ class MainWindow(QMainWindow):
         self.act_form.setEnabled(has_form)
         self.act_redact.setEnabled(has_pages)
         self.act_annot.setEnabled(has_pages)
+        # 签名栏与浏览页面右键「签名」一致：只在浏览模式可用；无签名时点击会给设置提示
+        self.act_signature.setEnabled(mode == "browse")
         self._on_annotations_changed(self.canvas.annotation_count())
         # 不在填写模式时：表单条虽然隐藏，计数也要跟当前文档同步（进入时不会先闪一下旧数字）
         if not form:
@@ -955,7 +1128,8 @@ class MainWindow(QMainWindow):
 
     def is_dirty(self) -> bool:
         """有没有"还没导出就会丢"的改动。刚导入文件本身不算改。"""
-        return self._edit_count > self._baseline or self.canvas.annotation_count() > 0
+        return (self._edit_count > self._baseline or self.canvas.annotation_count() > 0
+                or self.canvas.signature_count() > 0)
 
     def _on_edit(self) -> None:
         self._edit_count += 1
@@ -1207,6 +1381,19 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is getattr(self, "toolbar", None) and event.type() in (QEvent.Resize, QEvent.Show):
             self._schedule_toolbar_layout()
+        # 多签名时点击工具栏「签名」按钮：不触发默认动作，改为弹出带缩略图 combobox 的下拉层
+        if (obj is getattr(self, "_sig_button", None)
+                and event.type() == QEvent.MouseButtonRelease
+                and event.button() == Qt.LeftButton):
+            if len(self.canvas.signature_paths) >= 2:
+                try:
+                    inside = obj.rect().contains(event.position().toPoint())
+                except Exception:  # noqa: BLE001
+                    inside = True
+                obj.setDown(False)
+                if inside:
+                    self._show_signature_toolbar_menu()
+                return True
         if obj is self.search_input and event.type() == QEvent.KeyPress:
             key = event.key()
             if key == Qt.Key_Escape:
@@ -1262,6 +1449,7 @@ class MainWindow(QMainWindow):
 
         self.canvas.clear_selection()
         self.canvas.clear_annotations()
+        self.canvas.clear_signatures()
         self.canvas.marks.clear()
         if self.search_bar.isVisible():
             self.close_search()
@@ -1273,6 +1461,8 @@ class MainWindow(QMainWindow):
         self._saved_path = ""
         self._edit_count = 0
         self._baseline = 0
+        self._signed_docs.clear()
+        self._signature_edit_pw = ""
         self._refresh_actions()
         self._flash("已关闭文档")
         return True
@@ -1368,6 +1558,7 @@ class MainWindow(QMainWindow):
         uids = list(self.canvas.selection)
         self.canvas.rotate_marks(uids, delta)   # 没应用的标密框跟着页面一起转
         self.canvas.rotate_annotations(uids, delta)   # 没应用的标注也跟着页面转
+        self.canvas.rotate_signatures(uids, delta)    # 没应用的签名也跟着页面转
         with self.model.edit("旋转页面"):
             self.model.rotate_refs(uids, delta)
         for uid in uids:                        # 转完别让页面被挤出视口
@@ -1513,6 +1704,12 @@ class MainWindow(QMainWindow):
 
     def _commit_pending_annotations(self) -> bool:
         """保存 / 打印 / 提取 / 拼版 / 拆分前，把还没应用的标注先叠进页面。"""
+        if self.canvas.signature_count() > 0:
+            self._flash("还有未应用的签名：请先点签名条上的「应用签名」写入 PDF")
+            QMessageBox.information(
+                self, "还有未应用的签名",
+                "当前有还没应用的签名。\n请先点签名条上的「应用签名」写入 PDF，再继续保存 / 打印 / 提取 / 拼版 / 拆分。")
+            return False
         if self.canvas.annotation_count() == 0:
             return True
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1526,6 +1723,102 @@ class MainWindow(QMainWindow):
         self._flash(message)
         self._refresh_actions()
         return True
+
+    # ------------------------------------------------------------------ #
+    # 签名（V6.2 / V6.3）：多张签名 PNG 保存在 <程序目录>/signature 下
+    # ------------------------------------------------------------------ #
+    def _load_signature_library(self) -> list[str]:
+        """启动时加载签名目录；旧版 signature_path 指向目录外的有效 PNG 自动复制进来。"""
+        folder = paths.signature_dir()
+        saved = str(self.settings.get("signature_path") or "")
+        if saved:
+            saved_native = native_path(saved)
+            if validate_signature_png(saved_native)[0]:
+                try:
+                    same_dir = (os.path.normcase(os.path.dirname(os.path.abspath(saved_native)))
+                                == os.path.normcase(os.path.abspath(folder)))
+                except OSError:
+                    same_dir = False
+                if not same_dir:
+                    migrated, _error = import_signature_png(saved_native, folder)
+                    if migrated:
+                        self.settings.set("signature_path", migrated)
+                        self.settings.save()
+        return list_signature_files(folder)
+
+    def _refresh_signature_library(self, selected: str = "") -> None:
+        library = list_signature_files(paths.signature_dir())
+        self.canvas.set_signature_paths(library)
+        self._rebuild_signature_toolbar()
+        if library:
+            current = selected if selected in library else library[0]
+            if str(self.settings.get("signature_path") or "") != current:
+                self.settings.set("signature_path", current)
+                self.settings.save()
+        elif str(self.settings.get("signature_path") or ""):
+            self.settings.set("signature_path", "")
+            self.settings.save()
+
+    def choose_signature(self) -> None:
+        """编辑菜单：管理多张签名 PNG（下拉框带缩略图），保存到 signature 目录。"""
+        dialog = SignatureDialog(self, paths.signature_dir())
+        dialog.exec()
+        self._refresh_signature_library(dialog.current_path())
+        count = len(self.canvas.signature_paths)
+        if count:
+            self._flash(f"已更新签名：共 {count} 张（保存在 signature 目录）· 浏览页面右键「签名」选择置入")
+        else:
+            self._flash("还没有签名图片：点「编辑 → 设置签名...」添加带透明通道的 PNG")
+
+    def _on_signatures_changed(self, count: int) -> None:
+        if hasattr(self, "signature_label"):
+            self.signature_label.setText(f"签名 · 待应用 {count} 处")
+            self.btn_signature_apply.setEnabled(count > 0)
+            self.btn_clear_signatures.setEnabled(count > 0)
+        if hasattr(self, "signature_bar") and self.signature_bar is not None:
+            want = count > 0
+            if self.signature_bar.isVisible() != want:
+                self.signature_bar.setVisible(want)
+                self._activate_central_layout()
+        if hasattr(self, "lbl_stats"):
+            self._update_status()
+
+    def _ensure_signature_edit_password(self) -> str:
+        """置入过签名的文档在保存时必须有编辑密码；没有就生成一个并在对话框里明文显示。"""
+        if not self._signature_edit_pw:
+            alphabet = string.ascii_letters + string.digits
+            self._signature_edit_pw = "Sig-" + "".join(secrets.choice(alphabet) for _ in range(10))
+        return self._signature_edit_pw
+
+    def _on_signature_committed(self, doc_id: int) -> None:
+        self._signed_docs.add(int(doc_id))
+        self._ensure_signature_edit_password()
+
+    def _apply_signatures(self) -> None:
+        if self.canvas.signature_count() == 0:
+            self._flash("还没有待应用的签名")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            message = self.canvas.apply_signatures()
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("应用签名失败", exc)
+            return
+        QApplication.restoreOverrideCursor()
+        if self._signed_docs:
+            pw = self._ensure_signature_edit_password()
+            message += f" · 已自动加编辑密码：{pw}（保存时一并写入 PDF）"
+        self._flash(message)
+        self._refresh_actions()
+
+    def _clear_signatures(self) -> None:
+        if self.canvas.signature_count() == 0:
+            self._flash("没有待清除的签名")
+            return
+        self.canvas.clear_signatures()
+        self._flash("已清除未应用的签名")
+        self._refresh_actions()
 
     # ------------------------------------------------------------------ #
     # 填写表单（V5）
@@ -1762,74 +2055,34 @@ class MainWindow(QMainWindow):
         self._flash(message)
 
     def print_pages(self) -> None:
-        """打印：有选中页打选中，否则打全部；每页按页面比例居中适配纸张。"""
+        """打开「打印预览」：先看纸面效果、调好范围/纸张/方向/页边距/缩放，再点「打印」。
+
+        默认范围延续 V5 习惯：有选中页就打选中页，没选中打全部页。
+        预览里会先把还没应用的标注叠进页面，保证预览和打印结果一致。
+        """
         if self.canvas.mode == "form":
             self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再打印")
             return
-        refs = self.canvas.selected_refs() or list(self.model.pages)
-        if not refs:
-            return
-
-        printer = QPrinter(QPrinter.HighResolution)
-        dialog = QPrintDialog(printer, self)
-        dialog.setWindowTitle("打印 PDF")
-        if dialog.exec() != QDialog.Accepted:
+        if not self.model.pages:
             return
         if not self._commit_pending_annotations():
             return
-
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            total, failures = self._print_refs(printer, refs)
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        if failures:
-            QMessageBox.warning(self, "打印", f"有 {failures} 页渲染失败，已跳过")
-        else:
-            self._flash(f"已发送到打印机：{total} 页")
+        dialog = PrintPreviewDialog(self.model, list(self.model.pages),
+                                    self.canvas.selected_refs(), self.settings, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._flash(f"已发送到打印机：{dialog.total_printed} 页")
 
     def _print_refs(self, printer: QPrinter, refs: list) -> tuple[int, int]:
-        """把给定页引用绘制到 printer 上，返回 (总页数, 失败页数)。"""
-        painter = QPainter()
-        if not painter.begin(printer):
+        """把给定页引用绘制到 printer 上（沿用 printer 当前设置），返回 (总页数, 失败页数)。
+
+        保留给自检 / 直接传入 QPrinter 的场景；主流程走 PrintPreviewDialog。
+        """
+        try:
+            return print_refs(printer, self.model, refs)
+        except PrintError:
             QMessageBox.warning(self, "打印", "无法启动打印机")
             return 0, len(refs)
-
-        # HighResolution 下坐标系是设备像素，直接按设备像素矩形适配
-        page_rect = printer.pageRect(QPrinter.DevicePixel)
-        total = len(refs)
-        failures = 0
-        for i, ref in enumerate(refs):
-            doc = self.model.doc_of(ref)
-            if doc is None:
-                failures += 1
-                continue
-            try:
-                pix = pdfcore.render_page_pixmap(doc, ref.page_no, 2480)
-                pm = QPixmap.fromImage(pixmap_to_qimage(pix))
-                if ref.rotate:
-                    pm = pm.transformed(QTransform().rotate(ref.rotate),
-                                        Qt.SmoothTransformation)
-            except Exception:  # noqa: BLE001
-                failures += 1
-                continue
-
-            ar = pm.width() / pm.height() if pm.height() else 1.0
-            pw, ph = page_rect.width(), page_rect.height()
-            if pw / ph > ar:            # 纸张更宽 → 以高为准
-                bh = ph
-                bw = bh * ar
-            else:
-                bw = pw
-                bh = bw / ar
-            x = page_rect.x() + (pw - bw) / 2
-            y = page_rect.y() + (ph - bh) / 2
-            painter.drawPixmap(QRectF(x, y, bw, bh), pm, QRectF(pm.rect()))
-            if i < total - 1:
-                printer.newPage()
-        painter.end()
-        return total, failures
 
     def extract_selected(self) -> None:
         if self.canvas.mode == "form":
@@ -1887,10 +2140,22 @@ class MainWindow(QMainWindow):
             name = os.path.splitext(infos[0].name)[0] if infos else "合并"
             folder = start or (os.path.dirname(infos[0].path) if infos and infos[0].path else "")
             default = os.path.join(folder, f"{name}-合并.pdf")
-        dialog = SaveDialog(native_path(default), len(self.model.pages), self)
+        signed = bool(self._signed_docs)
+        owner_default = self._ensure_signature_edit_password() if signed else ""
+        if signed:
+            dialog = SaveDialog(native_path(default), len(self.model.pages), self,
+                                owner_default=owner_default, signed=True)
+        else:
+            # 保持普通保存的构造参数不变（兼容只接受三个参数的旧调用/自检替身）
+            dialog = SaveDialog(native_path(default), len(self.model.pages), self)
         if dialog.exec() != SaveDialog.Accepted:
             return
         request = dialog.request()
+        if signed:
+            # 置入过签名的文件必须带编辑密码：用户在对话框里清空也自动补回
+            if not request.options.owner_pw:
+                request.options.owner_pw = self._ensure_signature_edit_password()
+            self._signature_edit_pw = request.options.owner_pw
         path = native_path(request.path)      # 对话框无论给什么分隔符，落地一律用 \
         items = self.model.export_items()
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1913,6 +2178,8 @@ class MainWindow(QMainWindow):
         if extra.get("encrypted"):
             if request.options.user_pw:
                 notes.append("已用打开密钥加密（AES-256）")
+            if signed:
+                notes.append("签名文件已加编辑密钥（AES-256）")
             if extra.get("owner_generated"):
                 notes.append("编辑密钥自动生成，权限限制已生效")
         elif extra.get("restriction_ignored"):
@@ -1952,10 +2219,10 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self, f"关于 {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br>"
-            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印、加密。<br><br>"
+            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印（带预览）、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
-            "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印 · Ctrl+滚轮 缩放 · "
+            "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印预览 · Ctrl+滚轮 缩放 · "
             "Ctrl+B 标记密文 · Ctrl+T 填写表单 · Ctrl+F 查找/搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
             "Del 删除页 · Ctrl+Z 撤销")
 

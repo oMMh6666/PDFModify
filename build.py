@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -28,8 +29,7 @@ EXCLUDES = [
     "PySide6.QtSvg", "PySide6.QtXml", "PySide6.QtConcurrent", "PySide6.QtOpenGL",
     "PySide6.QtOpenGLWidgets", "PySide6.QtMultimedia", "PySide6.QtWebEngineCore",
     "tkinter", "unittest", "pydoc_data", "test", "lib2to3", "xmlrpc", "pdb",
-    "PIL", "pillow",
-]
+]  # 注意：Pillow（PIL）现在用于签名 PNG 的透明通道/任意角旋转，不能再排除
 
 README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
 =====================================================
@@ -43,10 +43,11 @@ README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
     templates.json        拼版模板
     split_templates.json  拆分模板（保存过拆分模板后才会生成）
     settings.json         初始缩放、窗口位置、标注选项等（深浅色不在这里，自动跟随系统）
+  signature\\         签名图片（「编辑 → 设置签名...」添加的带透明通道 PNG 都保存在这里）
 
 基本用法（所有操作都在中间的页面区里做）
 ----------------------------------------
-工具栏按钮都是“图标在上、短文字在下”，分组用竖线隔开：打开 保存 打印｜查找｜删页 提取 拼版 拆页 填表 涂黑 标注｜左转 右转｜缩小 放大 适合；菜单里保留完整名称，100%~200% 显示缩放下都能完整显示。
+工具栏按钮都是“图标在上、短文字在下”，分组用竖线隔开：打开 保存 打印｜查找｜删页 提取 拼版 拆页 填表 涂黑 标注｜签名｜左转 右转｜适合；菜单里保留完整名称，100%~200% 显示缩放下都能完整显示（缩小 / 放大保留在“视图”菜单和 Ctrl+- / Ctrl+= 快捷键）。
 「文件」菜单只保留 打开 / 保存/导出 / 打印 / 关闭当前文档 / 关联 PDF / 退出；提取、拼版、拆分页面统一从工具栏按钮进入（快捷键 Ctrl+E / Ctrl+M / Ctrl+Shift+M 照常可用），文件菜单不再重复列出。
 多页时每页顶部页外有勾选框（勾选=选中该页），勾选框右侧显示该页页码“第 N 页”；页码随页序重排/增删自动更新，字号固定不随缩放变形，不压在页面内容上。
 1. 拖入一个或多个 PDF，按拖入顺序接在现有页后面。
@@ -135,7 +136,16 @@ README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
     和拼版一样：选中模板自动回填参数，可「保存到模板」「另存为新模板…」「还原」，
     模板存在 config\\split_templates.json。切出来的是矢量页，文字仍可复制；
     可以"在当前位置替换原页"（Ctrl+Z 可撤销），也可以"单独另存为新 PDF 文件"。
-13. 打印：Ctrl+P，弹出系统打印对话框；有选中页就打选中页，没选中打全部。每页按纸张比例居中适配，页面旋转一并保留。
+13. 打印预览：Ctrl+P（或工具栏「打印」/「文件 → 打印」）打开打印预览窗口。
+    左边按真实纸张比例画出当前这一张纸（白纸、页边距虚线、页面内容的位置和大小），
+    滚轮、方向键、PgUp/PgDn 或「上一张 / 下一张」循环翻页；
+    右边选打印机、打印范围（全部页 / 选中的页 / 自定义页码，如 1-3,5）、
+    纸张（A4 / A3 / A5 / B5 / Letter）、方向（纵向 / 横向）、页边距（0~50mm，默认 10mm）、
+    缩放（适合纸张 / 实际大小 100%）、份数（1~99）。
+    默认沿用旧习惯：有选中页就打选中页，没选中打全部页；
+    每页按可打印区等比居中适配，页面旋转一并保留，点「打印」按 300dpi 输出。
+    上次的纸张 / 方向 / 页边距 / 缩放 / 份数记在 config\\settings.json，下次自动沿用；
+    系统里没有打印机时仍可预览，打印按钮禁用并提示。
 14. 查找 / 搜索：Ctrl+F，或点工具栏的放大镜「查找」按钮，或「编辑 → 查找」（三处等价）。
     打开后工具栏正下方弹出搜索条。
     · 只要有任何一页含文字：显示搜索框 + 「上一条」「下一条」+「当前 / 总数」。
@@ -166,10 +176,48 @@ README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
     逻辑宽度变窄时，工具栏自动把带文字的按钮收成纯图标（鼠标悬停仍能看到名称和快捷键），
     所有按钮都直接留在工具栏上，不会被挤进末尾的 » 溢出菜单。
     拼版 / 拆分对话框在高度不够的屏幕上内容区可以上下滚动，「确定」「取消」始终可见。
+20. 选择文字与复制（V6.1）：浏览模式下把鼠标移到页面文字上，光标会变成大写 I（工字型），
+    在空白处是标准箭头，页外勾选框仍是手形。
+    · 在文字上按住左键拖动即可选中文字：支持跨行拖动、从后往前反向拖、Shift+点击 延长选区、
+      Esc 取消；单击文字会直接选中并保持该字符的高亮（不用拖动，可直接 Ctrl+C）；
+      双击文字会选中它所在文本对象（整段 / 整个文本框）的全部文字，多行段落一起选中。
+      双击页面空白仍保留原来的「双击页面进入填写表单」行为。
+    · Ctrl+C / Ctrl+Insert，或右键选区选「复制」，可复制选中的文字。
+      复制只写入纯文本（剪贴板只有 text/plain，不带 HTML、字体、颜色等任何格式），中文按 Unicode 写入。
+    · 在页面空白处右键还能「全选本页文字」「取消选择」。
+    · 纯图片 / 扫描件没有文字层，鼠标保持箭头且拖不出选区；进入涂黑 / 标注 / 填写模式时文字选区自动清除；
+      在页面空白处拖动仍然按原来的方式调整页序。
+21. 签名（V6.2 / V6.3 / V6.4）：「编辑」菜单最下方（分隔线后）新增「设置签名...」，
+    打开签名管理对话框：下拉框直接带缩略图展示签名目录里的每一张 PNG（按文件名升序排列）。
+    点「添加签名...」选择一张带透明通道（alpha）的 PNG 图片，通过校验后自动复制保存到
+    程序目录下的 signature 文件夹（同名同内容复用；同名不同内容自动改名 名字_2.png，不覆盖）；
+    不带透明通道的 PNG / 非 PNG 会被拒绝并提示。「移除」可删除选中签名（只删 signature 目录里的副本）。
+    可设置多张签名，每张对应 signature 目录里的一张 PNG；
+    浏览模式下工具栏「标注」后新增单独一栏「签名」：
+    · 未设置签名时，点击给出提示：请到菜单「编辑」最下方「设置签名...」添加带透明通道的 PNG；
+    · 只有一张签名时，点击直接把该签名放到当前页面的正中央；
+    · 设置多张签名时，点击弹出下拉层，内置带图片缩略图的组合框（按 PNG 文件名升序显示，
+      中文按拼音、数字按数值），选中哪张就把哪张放到当前页面的正中央。
+    当前页面按视图正在看的那一页确定（当前页完整可见时优先当前页）；仅浏览模式可用。
+    在浏览模式下，页面右键菜单最下方（分隔线后）同样有「签名」：
+    · 未设置签名时置灰不可用；
+    · 只有一张签名时，点击「签名」直接把该 PNG 放到鼠标所在位置；
+    · 设置多张签名时，「签名」带下级菜单，按 PNG 文件名（不带 .png）列出每张签名，点哪张就置入哪张。
+    置入的签名默认保持原图比例、限制在页面内。
+    · 置入后可拖动移动、拖四角/边手柄等比例缩放（默认锁定原图横纵比例，按住 Shift 自由缩放）、
+      拖上方圆形手柄旋转；Del 删除选中签名，Esc 取消选中；
+      页面旋转时未应用的签名会跟着一起转；可放多个签名，也可「清除签名」全部放弃。
+      （V6.3.1）大幅面页面上放大签名后再点应用也不会再闪退。
+    · 置入后工具栏下方出现签名条，点「应用签名」才真正写入 PDF（保留透明背景，叠加在原内容上方，
+      应用后 Ctrl+Z 可撤销）；还有未应用签名时，保存 / 打印 / 提取 / 拼版 / 拆分前会提示先应用。
+    · 置入过签名的文件在点「应用签名」时会自动生成一个编辑密码（形如 Sig-XXXXXXXXXX，状态栏会显示），
+      保存时自动填入保存对话框的「编辑密钥」并随 PDF 以 AES-256 加密保存；即使清空编辑密钥也会自动补回，
+      只设编辑密钥时打开文件不需要密码、修改需要该编辑密钥。
 
 快捷键
 ------
-Ctrl+O 打开（替换当前文档）   Ctrl+W 关闭当前文档   Ctrl+P 打印   Ctrl+S 保存/导出
+Ctrl+O 打开（替换当前文档）   Ctrl+W 关闭当前文档   Ctrl+P 打印预览   Ctrl+S 保存/导出
+Ctrl+C 复制选中的页面文字（仅纯文本）   Ctrl+Insert 同上
 Ctrl+E 提取选中页   Ctrl+M 拼版   Ctrl+Shift+M 拆分页面
 Ctrl+B 标记密文(涂黑)   Ctrl+T 填写表单   Ctrl+F 查找   Ctrl+R 右转   Ctrl+Shift+R 左转   Del 删除页
 Ctrl+Z 撤销      Ctrl+Y 重做         Ctrl+A 全选
@@ -275,20 +323,50 @@ def build(onefile: bool) -> str:
     return distpath
 
 
-def stage_onedir(distpath: str, target: str) -> None:
-    if os.path.isdir(target):
-        shutil.rmtree(target, ignore_errors=True)
-    os.makedirs(target, exist_ok=True)
-    source = os.path.join(distpath, "PDFModify")
-    for item in os.listdir(source):
-        src = os.path.join(source, item)
-        dst = os.path.join(target, item)
+def _snapshot_user_data(target: str) -> str:
+    """打包前暂存用户数据：signature/ 里的签名 PNG 和 config/ 里的个人配置，避免重建目录时被清掉。"""
+    if not os.path.isdir(target):
+        return ""
+    snap = tempfile.mkdtemp(prefix="keep_userdata_", dir=BUILD)
+    for name in ("signature", "config"):
+        src = os.path.join(target, name)
         if os.path.isdir(src):
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, dst)
-    trim_payload(target)
-    _write_extras(target)
+            shutil.copytree(src, os.path.join(snap, name), dirs_exist_ok=True)
+    return snap
+
+
+def _restore_user_data(snap: str, target: str) -> None:
+    if not snap or not os.path.isdir(snap):
+        return
+    try:
+        for name in ("signature", "config"):
+            src = os.path.join(snap, name)
+            dst = os.path.join(target, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
+
+
+def stage_onedir(distpath: str, target: str) -> None:
+    os.makedirs(BUILD, exist_ok=True)
+    snap = _snapshot_user_data(target)
+    try:
+        if os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
+        os.makedirs(target, exist_ok=True)
+        source = os.path.join(distpath, "PDFModify")
+        for item in os.listdir(source):
+            src = os.path.join(source, item)
+            dst = os.path.join(target, item)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
+        trim_payload(target)
+        _write_extras(target)
+    finally:
+        _restore_user_data(snap, target)
 
 
 def stage_single(distpath: str, target: str) -> None:
@@ -338,6 +416,7 @@ def _write_extras(target: str) -> None:
     if not os.path.isfile(os.path.join(config, "settings.json")):
         shutil.copy2(os.path.join(ROOT, "config", "settings.json"),
                      os.path.join(config, "settings.json"))
+    os.makedirs(os.path.join(target, "signature"), exist_ok=True)
     with open(os.path.join(target, "使用说明.txt"), "w", encoding="utf-8-sig") as handle:
         handle.write(README)
 

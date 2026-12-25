@@ -315,6 +315,33 @@ class Model(QObject):
         self.bump(ref.doc_id, ref.page_no)
         return count
 
+    def apply_signatures(self, ref: PageRef, signatures: list[dict]) -> int:
+        """把待应用的签名图片叠加到一页最上方（保留透明通道），可撤销。返回应用条数。"""
+        doc = self.doc_of(ref)
+        if doc is None or not signatures:
+            return 0
+        has_forms = pdfcore.document_has_forms(doc)
+        snap = self.snapshot_path("sign")
+        try:
+            if has_forms:
+                pdfcore.snapshot_document(doc, snap)
+            else:
+                pdfcore.snapshot_page(doc, ref.page_no, snap)
+        except pdfcore.PdfError as exc:
+            _LOG.warning("签名快照失败: %s", exc)
+            snap = ""
+        count = pdfcore.apply_page_annotations(doc, ref.page_no, signatures)
+        if count <= 0:
+            return 0
+        if snap:
+            if has_forms:
+                self._push_undo(("docform", [(ref.doc_id, (ref.page_no,), snap)], "签名"))
+            else:
+                self._push_undo(("page", ref.doc_id, ref.page_no, snap, "签名"))
+            self.historyChanged.emit()
+        self.bump(ref.doc_id, ref.page_no)
+        return count
+
     # ------------------------------------------------------------------ #
     # 表单填写（V5）
     # ------------------------------------------------------------------ #

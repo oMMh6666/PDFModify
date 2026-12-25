@@ -92,11 +92,11 @@ def _child(factor: str) -> int:
     check("工具栏所有按钮都直接可见（无内容被挤进 » 溢出）",
           not hidden and not (ext and ext.isVisible() and hidden), f"hidden={hidden}")
     expect_labels = ("打开", "保存", "打印", "查找", "删页", "提取", "拼版", "拆页", "填表",
-                     "涂黑", "标注", "左转", "右转", "缩小", "放大", "适合")
+                     "涂黑", "标注", "签名", "左转", "右转", "适合")
     bar_btns = [toolbar.widgetForAction(a) for a in toolbar.actions() if not a.isSeparator()]
     bar_btns = [b for b in bar_btns if b is not None]
-    check("工具栏 16 个按钮都是「图标在上 + 文字在下」且短文字正确",
-          not win._toolbar_compact and len(bar_btns) == 16
+    check("工具栏 15 个按钮都是「图标在上 + 文字在下」且短文字正确",
+          not win._toolbar_compact and len(bar_btns) == 15
           and all(b.toolButtonStyle() == Qt.ToolButtonTextUnderIcon for b in bar_btns)
           and tuple(b.text() for b in bar_btns) == expect_labels,
           f"compact={win._toolbar_compact} texts={[b.text() for b in bar_btns]}")

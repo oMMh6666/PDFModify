@@ -7,15 +7,18 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QPushButton, QRadioButton, QScrollArea, QSpinBox, QVBoxLayout,
-                               QWidget)
+                               QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox,
+                               QVBoxLayout, QWidget)
 
-from . import pdfcore
+from . import paths, pdfcore
 from .paths import native_path
+from .signature import (delete_signature_file, import_signature_png, list_signature_files,
+                        signature_display_name)
 from .templates import (UNNAMED, NupTemplate, PAPER_SIZES, ORDER_LABELS, SplitTemplate,
                         default_split_templates, default_templates, save_split_templates,
                         save_templates, split_templates_path, templates_path, unique_id,
@@ -113,8 +116,11 @@ class SaveRequest:
 class SaveDialog(FitDialog):
     """保存/导出：目标路径 + 打开密钥 + 编辑密钥（都是明文两行）。"""
 
-    def __init__(self, default_path: str, page_count: int, parent=None) -> None:
+    def __init__(self, default_path: str, page_count: int, parent=None, *,
+                 owner_default: str = "", signed: bool = False) -> None:
         super().__init__(parent)
+        self._signed = bool(signed)
+        self._owner_default = str(owner_default or "")
         self.setWindowTitle("保存 PDF")
         self.setMinimumWidth(560)
         self._options = pdfcore.SaveOptions()
@@ -148,6 +154,11 @@ class SaveDialog(FitDialog):
         self.owner_edit = QLineEdit()
         self.owner_edit.setPlaceholderText("用于限制权限（编辑/复制/打印），留空则自动生成随机密钥")
         self.owner_edit.setEchoMode(QLineEdit.Normal)
+        if self._owner_default:
+            self.owner_edit.setText(self._owner_default)
+        if self._signed:
+            group.setTitle("加密（已置入签名：保存时自动加上编辑密钥）")
+            self.owner_edit.setPlaceholderText("已置入签名会自动补上编辑密钥（可在此修改）")
         form.addRow("编辑密钥", self.owner_edit)
         layout.addWidget(group)
 
@@ -163,6 +174,9 @@ class SaveDialog(FitDialog):
 
         hint = QLabel("提示：只填一个密钥时，程序会自动补一个随机编辑密钥，"
                       "这样权限限制才真正生效（否则 PDF 规范会忽略权限位）。")
+        if self._signed:
+            hint.setText("提示：这份文件已置入签名，保存时会自动加上编辑密钥（AES-256）并随 PDF 一并保存；"
+                         "编辑密钥可在此修改，留空会自动补回。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -201,6 +215,168 @@ class SaveDialog(FitDialog):
             self.path_edit.setFocus()
             return
         super().accept()
+
+
+def signature_preview_pixmap(path: str, width: int, height: int) -> QPixmap:
+    """把透明 PNG 画在浅色棋盘格上，缩略图能看清签名本身并看出透明背景。"""
+    canvas = QPixmap(width, height)
+    canvas.fill(QColor("#FFFFFF"))
+    painter = QPainter(canvas)
+    tile = 8
+    light = QColor("#E9ECF0")
+    for row in range(0, height, tile):
+        for col in range(0, width, tile):
+            if ((row // tile) + (col // tile)) % 2 == 0:
+                painter.fillRect(col, row, tile, tile, light)
+    pixmap = QPixmap(path)
+    if not pixmap.isNull():
+        scaled = pixmap.scaled(max(1, width - 10), max(1, height - 10),
+                               Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        painter.drawPixmap((width - scaled.width()) // 2,
+                           (height - scaled.height()) // 2, scaled)
+    painter.end()
+    return canvas
+
+
+class SignatureDialog(FitDialog):
+    """设置签名：管理 <程序目录>/signature 下的多张签名 PNG，下拉框带缩略图展示。"""
+
+    def __init__(self, parent=None, signature_dir: str | None = None) -> None:
+        super().__init__(parent)
+        self._dir = os.path.abspath(signature_dir or paths.signature_dir())
+        self._paths: list[str] = []
+        self.setWindowTitle("设置签名")
+        self.setMinimumWidth(640)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        title = QLabel("签名图片")
+        title.setObjectName("title")
+        layout.addWidget(title)
+
+        hint = QLabel("签名图片保存在程序目录下的 signature 文件夹。可添加多张带透明通道的 PNG；"
+                      "浏览 PDF 时右键菜单最下方「签名」：只有一张时直接置入，"
+                      "有多张时在「签名」下级菜单按 PNG 文件名选择。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.combo = QComboBox()
+        self.combo.setIconSize(QSize(112, 40))
+        self.combo.setMinimumHeight(54)
+        self.combo.setMaxVisibleItems(10)
+        self.combo.currentIndexChanged.connect(self._on_current_changed)
+        row.addWidget(self.combo, 1)
+        self.btn_add = QPushButton("添加签名...")
+        self.btn_add.clicked.connect(self.browse_and_add)
+        row.addWidget(self.btn_add)
+        self.btn_remove = QPushButton("移除")
+        self.btn_remove.clicked.connect(self.remove_selected)
+        row.addWidget(self.btn_remove)
+        layout.addLayout(row)
+
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumHeight(110)
+        self.preview.setStyleSheet("border:1px solid #3A3F47; border-radius:4px; padding:4px;")
+        layout.addWidget(self.preview)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("hint")
+        self.count_label.setWordWrap(True)
+        layout.addWidget(self.count_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.button(QDialogButtonBox.Ok).setText("确定")
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+
+        self._refresh()
+
+    # ------------------------------------------------------------------ #
+    def signature_paths(self) -> list[str]:
+        return list(self._paths)
+
+    def current_path(self) -> str:
+        index = self.combo.currentIndex()
+        if 0 <= index < len(self._paths):
+            return self._paths[index]
+        return ""
+
+    def _refresh(self, select_path: str | None = None) -> None:
+        self._paths = list_signature_files(self._dir)
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        for path in self._paths:
+            icon = QIcon(signature_preview_pixmap(path, 112, 40))
+            self.combo.addItem(icon, signature_display_name(path), path)
+            self.combo.setItemData(self.combo.count() - 1, path, Qt.ToolTipRole)
+        if not self._paths:
+            self.combo.setCurrentIndex(-1)
+            self.combo.setPlaceholderText("还没有签名：点「添加签名...」选择带透明通道的 PNG")
+            self.combo.setEnabled(False)
+        else:
+            self.combo.setEnabled(True)
+            index = 0
+            if select_path:
+                wanted = os.path.normcase(os.path.abspath(select_path))
+                for i, path in enumerate(self._paths):
+                    if os.path.normcase(os.path.abspath(path)) == wanted:
+                        index = i
+                        break
+            self.combo.setCurrentIndex(index)
+        self.combo.blockSignals(False)
+        self._on_current_changed(self.combo.currentIndex())
+
+    def _on_current_changed(self, _index: int) -> None:
+        path = self.current_path()
+        has = bool(path)
+        self.btn_remove.setEnabled(has)
+        if has:
+            self.preview.setPixmap(signature_preview_pixmap(path, 280, 110))
+            self.count_label.setText(
+                f"共 {len(self._paths)} 张签名 · 保存在 {self._dir}")
+        else:
+            self.preview.setText("暂无签名")
+            self.count_label.setText(f"暂无签名 · 保存在 {self._dir}")
+
+    def import_path(self, src: str) -> bool:
+        """校验并把 src 保存进签名目录，成功后刷新下拉框并选中新加的那张。"""
+        saved, error = import_signature_png(src, self._dir)
+        if error:
+            QMessageBox.warning(self, "签名图片不可用", error)
+            return False
+        self._refresh(select_path=saved)
+        return True
+
+    def browse_and_add(self) -> None:
+        start = os.path.dirname(self.current_path()) if self.current_path() else self._dir
+        path, _ = QFileDialog.getOpenFileName(
+            self, "添加签名图片（带透明通道的 PNG）", native_path(start), "PNG 图片 (*.png)")
+        if not path:
+            return
+        self.import_path(native_path(path))
+
+    def remove_selected(self) -> None:
+        path = self.current_path()
+        if not path:
+            return
+        name = os.path.basename(path)
+        answer = QMessageBox.question(
+            self, "移除签名",
+            f"确定从签名目录移除「{name}」吗？\n只会删除 signature 文件夹里的这张图片，不影响原始文件。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        ok, error = delete_signature_file(path, self._dir)
+        if not ok:
+            QMessageBox.warning(self, "移除签名失败", error)
+            return
+        self._refresh()
 
 
 class NupDialog(FitDialog):

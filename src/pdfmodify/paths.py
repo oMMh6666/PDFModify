@@ -29,6 +29,20 @@ def config_dir() -> str:
     return path
 
 
+def signature_dir() -> str:
+    """签名图片目录：<程序目录>/signature，不存在时创建。
+
+    用户通过「编辑 → 设置签名...」添加的带透明通道 PNG 都复制保存在这里；
+    目录里的每一张 PNG 就是一张可用签名（右键「签名」下级菜单按文件名列出）。
+    """
+    path = os.path.join(app_dir(), "signature")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
 def resource(*parts: str) -> str:
     """打包进程序内部的资源（PyInstaller 解包到 _MEIPASS）。"""
     base = getattr(sys, "_MEIPASS", None) or app_dir()
