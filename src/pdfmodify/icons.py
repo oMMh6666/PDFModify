@@ -147,6 +147,18 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawLine(QPointF(32, 11), QPointF(32, 53))
         painter.drawLine(QPointF(14, 32), QPointF(50, 32))
 
+    elif name == "crop":
+        # 与 Word 裁剪图标一致的两道交错直角裁切标记
+        painter.drawLine(QPointF(18, 9), QPointF(18, 42))
+        painter.drawLine(QPointF(18, 42), QPointF(55, 42))
+        painter.drawLine(QPointF(9, 22), QPointF(46, 22))
+        painter.drawLine(QPointF(46, 22), QPointF(46, 55))
+        # 交叠处两小段提示“可裁剪”
+        inner = _pen(color, 3.0)
+        painter.setPen(inner)
+        painter.drawLine(QPointF(25, 22), QPointF(25, 35))
+        painter.drawLine(QPointF(25, 35), QPointF(38, 35))
+
     elif name == "print":
         # 上方纸页 + 机身 + 下方出纸托盘
         painter.drawRect(QRectF(22, 10, 20, 18))

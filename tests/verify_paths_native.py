@@ -8,6 +8,7 @@ QFileDialog 在 Windows 上返回正斜杠，程序在对话框出入口都换�
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import time
@@ -131,6 +132,17 @@ def main() -> int:
     check("配置里的 last_dir 仍是反斜杠",
           "/" not in str(settings.get("last_dir") or ""),
           str(settings.get("last_dir")))
+
+    print("\n[5. 首次保存默认文件名：原文件名_修改_日期时间.pdf]")
+    win._saved_path = ""
+    _FakeSaveDlg.target = os.path.join(TMP, "sample_A_修改_新文件.pdf").replace("\\", "/")
+    win.save_as()
+    pump(200)
+    default_name = os.path.basename(_FakeSaveDlg.seen_default)
+    check("默认文件名是 原文件名_修改_YYYYMMDD_HHMMSS.pdf 且不含「合并」",
+          re.fullmatch(r"sample_A_修改_\d{8}_\d{6}\.pdf", default_name) is not None
+          and "合并" not in default_name,
+          default_name)
 
     win.close()
     print(f"\n结果：{len(PASS)} 通过，{len(FAIL)} 失败")

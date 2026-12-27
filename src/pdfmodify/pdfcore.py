@@ -28,6 +28,7 @@ from typing import NamedTuple, Sequence
 import fitz  # PyMuPDF
 
 from . import paths
+from .settings import ANNOT_WIDTH_MAX
 from .templates import NupTemplate, SplitTemplate
 
 _LOG = logging.getLogger(__name__)
@@ -359,15 +360,68 @@ def _normalized(rect: "fitz.Rect") -> fitz.Rect:
                      max(rect.x0, rect.x1), max(rect.y0, rect.y1))
 
 
+def _rect_mul(rect: "fitz.Rect", matrix: "fitz.Matrix") -> fitz.Rect:
+    """矩形四角经矩阵变换后的轴对齐包围盒（不依赖 Rect * Matrix 的实现细节）。"""
+    r = _normalized(fitz.Rect(rect))
+    pts = [fitz.Point(x, y) * matrix
+           for x, y in ((r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1))]
+    xs = [float(p.x) for p in pts]
+    ys = [float(p.y) for p in pts]
+    return fitz.Rect(min(xs), min(ys), max(xs), max(ys))
+
+
+def _page_cropbox_abs(page: "fitz.Page") -> fitz.Rect:
+    """当前 CropBox 在未旋转内容坐标里的绝对矩形（相对 MediaBox 左上角）。"""
+    mb = _normalized(fitz.Rect(page.mediabox))
+    cb = _normalized(fitz.Rect(page.cropbox))
+    dx, dy = cb.x0 - mb.x0, cb.y0 - mb.y0
+    return fitz.Rect(dx, dy, dx + cb.width, dy + cb.height)
+
+
+def _page_is_cropped(page: "fitz.Page") -> bool:
+    """这一页的可见范围是否已被 CropBox 收窄（与 MediaBox 不一致）。"""
+    mb = _normalized(fitz.Rect(page.mediabox))
+    cb = _normalized(fitz.Rect(page.cropbox))
+    return any(abs(a - b) > 0.05 for a, b in
+               ((cb.x0, mb.x0), (cb.y0, mb.y0), (cb.x1, mb.x1), (cb.y1, mb.y1)))
+
+
+def _visual_rect_to_full_visual(page: "fitz.Page", rect: "fitz.Rect") -> fitz.Rect:
+    """当前可见页的视觉坐标（page.rect 空间）→ 未裁剪整页的视觉坐标。"""
+    mb = _normalized(fitz.Rect(page.mediabox))
+    cb = _normalized(fitz.Rect(page.cropbox))
+    r = _normalized(fitz.Rect(rect))
+    rot = int(page.rotation) % 360
+    if rot == 90:
+        ox, oy = mb.y1 - cb.y1, cb.x0 - mb.x0
+    elif rot == 180:
+        ox, oy = mb.x1 - cb.x1, mb.y1 - cb.y1
+    elif rot == 270:
+        ox, oy = cb.y0 - mb.y0, mb.x1 - cb.x1
+    else:
+        ox, oy = cb.x0 - mb.x0, cb.y0 - mb.y0
+    return fitz.Rect(ox + r.x0, oy + r.y0, ox + r.x1, oy + r.y1)
+
+
+def _visual_rect_to_content_abs(page: "fitz.Page", rect: "fitz.Rect") -> fitz.Rect:
+    """当前可见页的视觉坐标（page.rect 空间）→ 未旋转内容绝对坐标（相对 MediaBox 左上角）。
+
+    PyMuPDF 的 rotation/derotation_matrix 在页面裁过 CropBox 后给的是「相对 CropBox
+    左上角」的内容坐标，而 set_cropbox / add_redact_annot / draw_rect 等写操作最终
+    需要未旋转内容绝对坐标；这里统一把 CropBox 偏移补回去。
+    """
+    local = _rect_mul(fitz.Rect(rect), page.derotation_matrix)
+    cb = _page_cropbox_abs(page)
+    return _normalized(fitz.Rect(cb.x0 + local.x0, cb.y0 + local.y0,
+                                 cb.x0 + local.x1, cb.y0 + local.y1))
+
+
 def visual_to_content_rect(page: "fitz.Page", rect: "fitz.Rect") -> fitz.Rect:
-    """视觉矩形（含 /Rotate）→ 未旋转内容坐标。"""
+    """视觉矩形（含 /Rotate 与 CropBox）→ 未旋转内容绝对坐标。"""
     try:
-        mapped = fitz.Rect(rect) * page.derotation_matrix
+        return _visual_rect_to_content_abs(page, fitz.Rect(rect))
     except Exception:  # noqa: BLE001
         return _normalized(fitz.Rect(rect))
-    if not isinstance(mapped, fitz.Rect):
-        mapped = fitz.Rect(getattr(mapped, "rect", mapped))
-    return _normalized(mapped)
 
 
 def redact_region(doc: fitz.Document, page_no: int, rect: "fitz.Rect", *,
@@ -402,54 +456,73 @@ def redact_region(doc: fitz.Document, page_no: int, rect: "fitz.Rect", *,
         return outcome
 
     target = visual_to_content_rect(page, target_visual)
-
+    # 实测：PyMuPDF 1.24 在「带 /Rotate 且 CropBox 非零偏移」的页面上，
+    # add_redact_annot / draw_rect 会忽略 CropBox 偏移 → 涂黑落到别处。
+    # 擦除期间临时把 CropBox 展开到 MediaBox（整页坐标没有偏移），做完再恢复 CropBox。
+    saved_crop = _normalized(fitz.Rect(page.cropbox)) if _page_is_cropped(page) else None
     try:
-        page.add_redact_annot(target)
-        page.apply_redactions(
-            images=REDACT_IMAGE_PIXELS,
-            graphics=REDACT_LINE_ART_REMOVE_IF_COVERED,
-            text=REDACT_TEXT_REMOVE,
-        )
-    except Exception as exc:  # noqa: BLE001
-        outcome.reason = f"擦除失败：{exc}"
-        _LOG.exception("apply_redactions 失败")
-        return outcome
-
-    # apply_redactions 后旧 Page 失效，必须重新取页
-    page = doc.load_page(page_no)
-    dirty = _region_dirty(page, target)
-
-    if dirty is None:
+        if saved_crop is not None:
+            page.set_cropbox(page.mediabox)
+            page = doc.load_page(page_no)
         try:
-            page.draw_rect(target, color=None, fill=(0, 0, 0), width=0)
+            page.add_redact_annot(target)
+            page.apply_redactions(
+                images=REDACT_IMAGE_PIXELS,
+                graphics=REDACT_LINE_ART_REMOVE_IF_COVERED,
+                text=REDACT_TEXT_REMOVE,
+            )
         except Exception as exc:  # noqa: BLE001
-            outcome.reason = f"绘制黑块失败：{exc}"
+            outcome.reason = f"擦除失败：{exc}"
+            _LOG.exception("apply_redactions 失败")
+            return outcome
+
+        # apply_redactions 后旧 Page 失效，必须重新取页
+        page = doc.load_page(page_no)
+        dirty = _region_dirty(page, target)
+
+        if dirty is None:
+            try:
+                page.draw_rect(target, color=None, fill=(0, 0, 0), width=0)
+            except Exception as exc:  # noqa: BLE001
+                outcome.reason = f"绘制黑块失败：{exc}"
+                return outcome
+            outcome.ok = True
+            outcome.reason = "已彻底抹除并涂黑"
+            return outcome
+
+        outcome.text_left = dirty[1]
+        if not rasterize_on_residual:
+            try:
+                page.draw_rect(target, color=None, fill=(0, 0, 0), width=0)
+            except Exception as exc:  # noqa: BLE001
+                outcome.reason = f"绘制黑块失败：{exc}"
+                return outcome
+            outcome.ok = True
+            outcome.residual = True
+            outcome.reason = f"区域内有不可单独删除的{_DIRTY_LABEL.get(dirty[0], '内容')}，已黑块覆盖（可被还原）"
+            return outcome
+
+        # 深度栅格化：先恢复可见范围，再按「当前可见画面」整页栅格化替换（会把裁剪扁平成新页尺寸）
+        if saved_crop is not None:
+            page = doc.load_page(page_no)
+            page.set_cropbox(saved_crop)
+            saved_crop = None
+        try:
+            _rasterize_replace(doc, page_no, [target_visual])
+        except Exception as exc:  # noqa: BLE001
+            outcome.reason = f"深度栅格化失败：{exc}"
             return outcome
         outcome.ok = True
-        outcome.reason = "已彻底抹除并涂黑"
+        outcome.rasterized = True
+        outcome.reason = "区域含无法单独删除的图案，已整页栅格化（本页文字将不可搜索）"
         return outcome
-
-    outcome.text_left = dirty[1]
-    if not rasterize_on_residual:
-        try:
-            page.draw_rect(target, color=None, fill=(0, 0, 0), width=0)
-        except Exception as exc:  # noqa: BLE001
-            outcome.reason = f"绘制黑块失败：{exc}"
-            return outcome
-        outcome.ok = True
-        outcome.residual = True
-        outcome.reason = f"区域内有不可单独删除的{_DIRTY_LABEL.get(dirty[0], '内容')}，已黑块覆盖（可被还原）"
-        return outcome
-
-    try:
-        _rasterize_replace(doc, page_no, [target_visual])
-    except Exception as exc:  # noqa: BLE001
-        outcome.reason = f"深度栅格化失败：{exc}"
-        return outcome
-    outcome.ok = True
-    outcome.rasterized = True
-    outcome.reason = "区域含无法单独删除的图案，已整页栅格化（本页文字将不可搜索）"
-    return outcome
+    finally:
+        if saved_crop is not None:
+            try:
+                restore_page_obj = doc.load_page(page_no)
+                restore_page_obj.set_cropbox(saved_crop)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("恢复 CropBox 失败 page=%s: %s", page_no, exc)
 
 
 _DIRTY_LABEL = {"text": "残留文字", "image": "残留位图", "vector": "残留矢量图形"}
@@ -512,6 +585,41 @@ def _rasterize_replace(doc: fitz.Document, page_no: int,
         doc.insert_pdf(temp, from_page=0, to_page=0, start_at=start_at)
     finally:
         close_quietly(temp)
+
+
+def crop_page(doc: fitz.Document, page_no: int, rect: "fitz.Rect") -> bool:
+    """按视觉矩形 rect（page.rect 空间，已含 /Rotate）设置页面 CropBox（裁剪页面）。
+
+    - 只收窄可见范围，不删除页面内容；导出/打印/旋转与现有坐标体系一致。
+    - 画面以外被隐藏的内容以后仍可继续裁剪保留区域（只改 CropBox）。
+    - 矩形已与当前页面一致，或过小/非法时返回 False（不做修改）。
+    """
+    if not doc_is_open(doc) or not (0 <= page_no < doc.page_count):
+        return False
+    page = doc.load_page(page_no)
+    current = fitz.Rect(page.rect)
+    target = _normalized(fitz.Rect(rect)) & current
+    if target.is_empty or target.width < 4.0 or target.height < 4.0:
+        return False
+    if (abs(target.x0 - current.x0) < 0.05 and abs(target.y0 - current.y0) < 0.05
+            and abs(target.x1 - current.x1) < 0.05 and abs(target.y1 - current.y1) < 0.05):
+        return False
+    # 视觉坐标 → 未旋转内容绝对坐标（含当前 CropBox 偏移；支持连续多次裁剪），
+    # 再夹回当前可见范围（不能借裁剪把已裁掉的内容再扩出来）。
+    try:
+        content = _visual_rect_to_content_abs(page, target)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("裁剪坐标换算失败 page=%s: %s", page_no, exc)
+        return False
+    content = _normalized(content) & _page_cropbox_abs(page)
+    if content.is_empty or content.width < 4.0 or content.height < 4.0:
+        return False
+    try:
+        page.set_cropbox(content)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("设置 CropBox 失败 page=%s: %s", page_no, exc)
+        return False
+    return True
 
 
 def snapshot_page(doc: fitz.Document, page_no: int, out_path: str) -> str:
@@ -752,6 +860,7 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
 
     overlay = fitz.open()
     applied = 0
+    annot_font_tmp = ""
     try:
         op = overlay.new_page(width=width_pt, height=height_pt)
         shape = op.new_shape()
@@ -764,7 +873,7 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
             try:
                 kind = str(spec.get("shape") or "")
                 color = _parse_hex_color(spec.get("color"))
-                width = max(0.2, min(80.0, float(spec.get("width") or 3.0)))
+                width = max(0.2, min(ANNOT_WIDTH_MAX, float(spec.get("width") or 3.0)))
                 try:
                     rotation = float(spec.get("rotation") or 0.0) % 360.0
                 except (TypeError, ValueError):
@@ -876,7 +985,21 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     applied -= 1
 
         if texts:
-            # 内置中文黑体（非嵌入，体积只增几十 KB），中英文都能正常显示
+            # 画布用 Microsoft YaHei（QFont pixelSize）绘制文本；导出端必须用同一字体，
+            # 否则内置 china-s 会把英文/数字/空格画成全角宽度，应用后整行明显被拉宽。
+            # 这里按实际用到的字符把系统雅黑裁成很小的子集再嵌入（只增大几 KB~几十 KB）。
+            annot_font_file = ""
+            for candidate in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyh.ttf"):
+                if not os.path.isfile(candidate):
+                    continue
+                unicodes = {ord(ch) for _p, text, _fs, _c, _r, _pv in texts
+                            for ch in text if ord(ch) >= 32}
+                annot_font_tmp = os.path.join(
+                    paths.cache_dir(), f"annotfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+                if _subset_font_file(candidate, unicodes, annot_font_tmp):
+                    annot_font_file = annot_font_tmp
+                    break
+                annot_font_tmp = ""
             for (x, y), text, fontsize, color, rotation, pivot in texts:
                 morph = None
                 if abs(rotation) >= 0.01:
@@ -885,13 +1008,21 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     # PyMuPDF morph 矩阵的旋转方向与屏幕 y 向下坐标相反，这里取 (-sin, +sin)
                     morph = (fitz.Point(pivot[0], pivot[1]),
                              fitz.Matrix(c, -s, s, c, 0, 0))
+                # 画布 annotation_font() 用 setPixelSize(round(fontsize)) 画字，
+                # 基线间距却按未取整的 fontsize 计算；导出端保持完全相同口径，
+                # 字符大小与行距/原点才能和画布逐像素对齐。
+                glyph_size = float(max(1, int(round(float(fontsize)))))
                 for index, line in enumerate(text.splitlines() or [text]):
                     if not line:
                         continue
                     baseline = y + fontsize * (0.88 + index * 1.22)
                     if morph is None and (baseline <= page_rect.y0 + 1 or baseline > page_rect.y1):
                         continue
-                    kwargs = {"fontsize": fontsize, "fontname": "china-s", "color": color}
+                    if annot_font_file:
+                        kwargs = {"fontsize": glyph_size, "fontname": "PMF_ANNOT",
+                                  "fontfile": annot_font_file, "color": color}
+                    else:
+                        kwargs = {"fontsize": glyph_size, "fontname": "china-s", "color": color}
                     if morph is not None:
                         kwargs["morph"] = morph
                     op.insert_text((max(page_rect.x0 + 1, x), baseline), line, **kwargs)
@@ -903,14 +1034,39 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
             # 正确做法：贴到「反旋转后的页面矩形」，同时用 rotate=page.rotation 把
             # 叠加页（视觉坐标）先转回未旋转内容坐标，再由页面 /Rotate 转回视觉，
             # 这样矩形/椭圆/箭头/文本的落点都与画布完全一致。
-            target_rect = fitz.Rect(page_rect * page.derotation_matrix)
-            target_rect.normalize()
-            page.show_pdf_page(target_rect, overlay, 0, overlay=True,
-                               keep_proportion=False, rotate=int(page.rotation) % 360)
+            #
+            # 但 PyMuPDF 1.24 在「带 /Rotate 且 CropBox 有非零偏移（裁剪过）」的页面上，
+            # show_pdf_page 会漏掉 CropBox 偏移，叠加页被贴到原 MediaBox 坐标 → 签名/标注
+            # 错位甚至跑出可见区域。这里在裁剪页上临时把 CropBox 展开到 MediaBox，
+            # 用「整页视觉坐标」换算贴图位置，贴完恢复 CropBox；未裁剪页走原路径。
+            saved_crop = _normalized(fitz.Rect(page.cropbox)) if _page_is_cropped(page) else None
+            try:
+                if saved_crop is not None:
+                    full_visual = _visual_rect_to_full_visual(page, page_rect)
+                    page.set_cropbox(page.mediabox)
+                    page = doc.load_page(page_no)
+                    target_rect = _rect_mul(full_visual, page.derotation_matrix)
+                else:
+                    target_rect = _rect_mul(page_rect, page.derotation_matrix)
+                target_rect.normalize()
+                page.show_pdf_page(target_rect, overlay, 0, overlay=True,
+                                   keep_proportion=False, rotate=int(page.rotation) % 360)
+            finally:
+                if saved_crop is not None:
+                    try:
+                        restore_page = doc.load_page(page_no)
+                        restore_page.set_cropbox(saved_crop)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOG.warning("叠加标注后恢复 CropBox 失败 page=%s: %s", page_no, exc)
     except Exception as exc:  # noqa: BLE001
         raise PdfError(f"叠加标注失败：{exc}") from exc
     finally:
         close_quietly(overlay)
+        if annot_font_tmp:
+            try:
+                os.remove(annot_font_tmp)
+            except OSError:
+                pass
     return applied
 
 

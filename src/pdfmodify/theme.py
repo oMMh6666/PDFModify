@@ -219,6 +219,10 @@ def stylesheet(theme: str) -> str:
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};
     }}
+    QFrame#cropBar {{
+        background: {c['panel_alt']};
+        border-bottom: 1px solid {c['border']};
+    }}
     QFrame#annotBar {{
         background: {c['panel_alt']};
         border-bottom: 1px solid {c['border']};

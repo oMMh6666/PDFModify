@@ -107,10 +107,12 @@ def main() -> None:
               and win.act_zoom_out.shortcut().toString() == "Ctrl+-"
               and win.act_fit_page.shortcut().toString() == "Ctrl+0",
               f"{win.act_zoom_in.shortcut().toString()} / {win.act_zoom_out.shortcut().toString()} / {win.act_fit_page.shortcut().toString()}")
-        check("未打开文档时签名按钮在浏览模式可用（点击可提示设置签名）",
-              win.act_signature.isEnabled() and win.canvas.page_for_view_center() is None)
+        check("未打开文档时签名按钮禁用、不出现下拉 combobox",
+              not win.act_signature.isEnabled()
+              and win._sig_toolbar_menu is None and win._sig_toolbar_combo is None
+              and win.canvas.page_for_view_center() is None)
 
-        print("\n[2. 未设置签名：提示去 编辑→最下方 设置签名]")
+        print("\n[2. 未设置签名：按钮禁用、不出现下拉/不置入]")
         shown = []
         orig_info = QMessageBox.information
         QMessageBox.information = staticmethod(lambda *a, **k: shown.append(a))
@@ -119,12 +121,9 @@ def main() -> None:
             pump(60)
         finally:
             QMessageBox.information = orig_info
-        msg = " ".join(str(x) for x in shown[0]) if shown else ""
-        check("点击签名按钮弹出设置提示", bool(shown))
-        check("提示文案指向菜单「编辑」最下方「设置签名...」",
-              "编辑" in msg and "最下方" in msg and "设置签名" in msg and "透明" in msg, msg)
-        check("提示同步到状态栏", "设置签名" in win.lbl_hint.text(), win.lbl_hint.text())
-        check("未设置签名时不置入任何签名", win.canvas.signature_count() == 0)
+        check("未设置签名时签名按钮禁用", not win.act_signature.isEnabled())
+        check("禁用状态下触发不弹设置提示、不置入签名",
+              not shown and win.canvas.signature_count() == 0)
 
         print("\n[3. 单一签名：点击直接在当前页居中置入]")
         src1 = make_rgba_png(os.path.join(TMP, "src1", "签名一.png"))
@@ -132,6 +131,9 @@ def main() -> None:
         win._refresh_signature_library()
         check("刷新签名库后画布有一张签名", win.canvas.signature_paths == [saved1])
         btn_sig = bar.widgetForAction(win.act_signature)
+        check("有签名但未打开页面：签名按钮仍禁用、无下拉层",
+              not win.act_signature.isEnabled()
+              and win._sig_toolbar_menu is None and win._sig_toolbar_combo is None)
         check("唯一签名时按钮无下拉菜单（点击直接置入）",
               win._sig_toolbar_menu is None and win._sig_toolbar_combo is None)
 
@@ -139,6 +141,8 @@ def main() -> None:
         win.open_files([pdf])
         pump(400)
         canvas = win.canvas
+        check("打开页面且有签名后签名按钮恢复可用",
+              win.act_signature.isEnabled() and canvas.mode == "browse")
         refs = list(win.model.pages)
         page1 = canvas.items[refs[0].uid]
         page2 = canvas.items[refs[1].uid]
@@ -254,9 +258,9 @@ def main() -> None:
         delete_signature_file(saved1, sig_dir)
         win._refresh_signature_library()
         btn_sig = bar.widgetForAction(win.act_signature)
-        check("删空后按钮恢复无签名状态（无下拉层）",
+        check("删空后按钮禁用（无下拉层、无 combobox）且不出现签名",
               win._sig_toolbar_menu is None and win._sig_toolbar_combo is None
-              and not win.canvas.signature_paths)
+              and not win.canvas.signature_paths and not win.act_signature.isEnabled())
         shown.clear()
         QMessageBox.information = staticmethod(lambda *a, **k: shown.append(a))
         try:
@@ -264,9 +268,13 @@ def main() -> None:
             pump(60)
         finally:
             QMessageBox.information = orig_info
-        check("删空后点击再次提示去编辑菜单设置签名", bool(shown) and "最下方" in str(shown[0]))
+        check("删空后按钮禁用、触发不弹提示也不置入", not shown and canvas.signature_count() == 0)
 
         print("\n[5. 非浏览模式禁用签名栏；切回浏览恢复]")
+        import_signature_png(src1, sig_dir)
+        win._refresh_signature_library()
+        pump(100)
+        check("重新有签名后按钮恢复可用", win.act_signature.isEnabled())
         win.act_annot.trigger()
         pump(120)
         check("进入标注模式时工具栏签名按钮禁用", not win.act_signature.isEnabled())

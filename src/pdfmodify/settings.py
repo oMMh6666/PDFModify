@@ -21,7 +21,7 @@ ANNOT_DEFAULT_SHAPE = "rect"
 ANNOT_DEFAULT_COLOR = "#E53935"
 ANNOT_DEFAULT_WIDTH = 3.0
 ANNOT_WIDTH_MIN = 0.5
-ANNOT_WIDTH_MAX = 20.0
+ANNOT_WIDTH_MAX = 100.0
 
 DEFAULTS: dict[str, Any] = {
     # 深浅色不在这里：自动跟随系统（见 theme.system_theme），没有选项可配

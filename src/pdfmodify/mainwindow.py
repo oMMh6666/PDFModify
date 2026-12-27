@@ -6,6 +6,7 @@ import os
 import secrets
 import string
 import traceback
+from datetime import datetime
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
@@ -60,6 +61,7 @@ class MainWindow(QMainWindow):
         self._sig_toolbar_menu: QMenu | None = None
         self._sig_toolbar_combo: QComboBox | None = None
         self._sig_toolbar_paths: list[str] = []
+        self._sig_toolbar_has_pages: bool = False
         self._sig_button: QToolButton | None = None
         self._templates = templates.load_templates()
         self._icon_map: dict[QAction, str] = {}
@@ -104,6 +106,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.search_bar)
         self.redact_bar = self._build_redact_bar()
         layout.addWidget(self.redact_bar)
+        self.crop_bar = self._build_crop_bar()
+        layout.addWidget(self.crop_bar)
         self.annot_bar = self._build_annot_bar()
         layout.addWidget(self.annot_bar)
         self.annot_edit_bar = self._build_annot_edit_bar()
@@ -151,6 +155,7 @@ class MainWindow(QMainWindow):
 
         self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
+        self.crop_bar.setVisible(False)
         self.annot_bar.setVisible(False)
         self.annot_edit_bar.setVisible(False)
         self.form_bar.setVisible(False)
@@ -273,6 +278,40 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_leave_redact)
         return bar
 
+    def _build_crop_bar(self) -> QFrame:
+        """工具栏正下方的裁剪条（V6.5）：拖动四角/四边选择保留区域，再应用裁剪。"""
+        bar = QFrame(self)
+        bar.setObjectName("cropBar")
+        bar.setFixedHeight(46)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(12)
+
+        tag = QLabel("裁剪")
+        tag.setStyleSheet("font-weight:600; color:#4D9BFF;")
+        layout.addWidget(tag)
+
+        hint = QLabel("拖动四角 / 四边调整保留范围（框内可整体移动）· 框外区域会被裁掉 · 点「应用裁剪」生效")
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+        layout.addStretch(1)
+
+        self.btn_crop_reset = QPushButton("重置范围")
+        self.btn_crop_reset.setToolTip("把裁剪框恢复成当前整页")
+        self.btn_crop_reset.clicked.connect(self._reset_crop)
+        layout.addWidget(self.btn_crop_reset)
+
+        self.btn_crop_apply = QPushButton("应用裁剪")
+        self.btn_crop_apply.setObjectName("primary")
+        self.btn_crop_apply.setToolTip("只保留裁剪框内的页面区域，框外部分裁掉；之后可用 Ctrl+Z 撤销")
+        self.btn_crop_apply.clicked.connect(self._apply_crop)
+        layout.addWidget(self.btn_crop_apply)
+
+        self.btn_crop_leave = QPushButton("退出裁剪")
+        self.btn_crop_leave.clicked.connect(lambda: self._set_crop_mode(False))
+        layout.addWidget(self.btn_crop_leave)
+        return bar
+
     def _build_annot_bar(self) -> QFrame:
         """工具栏正下方的标注条（V5.2）：形状 / 颜色 / 粗细 + 清除 / 应用 / 退出。"""
         bar = QFrame(self)
@@ -324,7 +363,7 @@ class MainWindow(QMainWindow):
         self.annot_width_slider.setPageStep(10)
         self.annot_width_slider.setValue(int(round(self._annot_width * 10)))
         self.annot_width_slider.setFixedWidth(84)
-        self.annot_width_slider.setToolTip("横向拖动调整标注粗细（0.5–20 pt）")
+        self.annot_width_slider.setToolTip("横向拖动调整标注粗细（0.5–100 pt）")
         self.annot_width_slider.valueChanged.connect(self._on_annot_width_slider)
         layout.addWidget(self.annot_width_slider)
 
@@ -335,7 +374,7 @@ class MainWindow(QMainWindow):
         self.annot_width_spin.setSuffix(" pt")
         self.annot_width_spin.setValue(self._annot_width)
         self.annot_width_spin.setFixedWidth(84)
-        self.annot_width_spin.setToolTip("也可以直接输入粗细（0.5–20 pt）；文本时字号 = 粗细 × 4")
+        self.annot_width_spin.setToolTip("也可以直接输入粗细（0.5–100 pt）；文本时字号 = 粗细 × 4")
         self.annot_width_spin.valueChanged.connect(self._on_annot_width_spin)
         layout.addWidget(self.annot_width_spin)
 
@@ -706,6 +745,12 @@ class MainWindow(QMainWindow):
         self.act_annot.setToolTip("标注（工具栏或 编辑 菜单进入）：矩形/椭圆/箭头/文本浮在页面之上，不改原 PDF 内容")
         self.act_annot.toggled.connect(self._set_annot_mode)
 
+        # V6.5：裁剪页面（工具栏「拆页」后）——Word 式裁剪框，应用后只保留框内区域
+        self.act_crop = QAction("裁剪页面", self)
+        self.act_crop.setCheckable(True)
+        self.act_crop.setToolTip("裁剪（工具栏或 编辑 菜单进入）：拖动四角/四边选择保留范围，点「应用裁剪」裁掉当前页多余部分")
+        self.act_crop.toggled.connect(self._set_crop_mode)
+
         # V6.4：工具栏「签名」栏——无签名提示设置；唯一签名直接居中置入；多签名弹出带缩略图的下拉框
         self.act_signature = QAction("签名", self)
         self.act_signature.setIconText("签名")
@@ -754,7 +799,7 @@ class MainWindow(QMainWindow):
         self.addActions([self.act_open, self.act_save, self.act_print, self.act_extract, self.act_nup,
                          self.act_close_doc,
                          self.act_rot_left, self.act_rot_right, self.act_delete,
-                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_annot, self.act_find,
+                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_annot, self.act_crop, self.act_find,
                          self.act_close_search, self.act_refresh])
 
         for act, name in ((self.act_open, "open"), (self.act_save, "save"),
@@ -764,6 +809,7 @@ class MainWindow(QMainWindow):
                           (self.act_split, "split"),
                           (self.act_extract, "extract"), (self.act_form, "form"),
                           (self.act_redact, "redact"), (self.act_annot, "annot"),
+                          (self.act_crop, "crop"),
                           (self.act_signature, "sign"),
                           (self.act_find, "find"),
                           (self.act_undo, "undo"), (self.act_redo, "redo"),
@@ -788,6 +834,7 @@ class MainWindow(QMainWindow):
             self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
             self.act_annot: "标注：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
+            self.act_crop: "裁剪页面：拖动四角/四边调整保留范围，框外区域会被裁掉；点「应用裁剪」才写入，可 Ctrl+Z 撤销",
             self.act_signature: "签名：把签名图片居中放到当前页面；唯一签名直接置入，多个签名弹出缩略图下拉框；未设置时请到「编辑」最下方「设置签名...」添加",
             self.act_set_signature: "设置签名：添加/管理多张带透明通道的 PNG（保存在程序目录 signature 文件夹），之后在浏览页面右键菜单最下方「签名」选择置入",
             self.act_find: "查找（Ctrl+F）：在当前文档里查找文字，高亮全部结果，上一条/下一条定位",
@@ -811,8 +858,8 @@ class MainWindow(QMainWindow):
     TOOLBAR_LABELS = (
         ("act_open", "打开"), ("act_save", "保存"), ("act_print", "打印"),
         ("act_find", "查找"), ("act_delete", "删页"), ("act_extract", "提取"),
-        ("act_nup", "拼版"), ("act_split", "拆页"), ("act_form", "填表"),
-        ("act_redact", "涂黑"), ("act_annot", "标注"), ("act_signature", "签名"),
+        ("act_nup", "拼版"), ("act_split", "拆页"), ("act_crop", "裁剪"),
+        ("act_form", "填表"), ("act_redact", "涂黑"), ("act_annot", "标注"), ("act_signature", "签名"),
         ("act_rot_left", "左转"), ("act_rot_right", "右转"),
         ("act_fit_page", "适合"),
     )
@@ -839,11 +886,14 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         # 撤销/重做只留在"编辑"菜单和快捷键里：放工具栏上最容易被误点，
         # 而且日常用得少，按用户要求不占工具栏位置。
-        # 删页放到提取前，和提取/拼版/拆页/填表/涂黑同一栏
+        # 删页 / 提取 / 拼版 / 拆页 / 裁剪 同一栏
         bar.addAction(self.act_delete)
         bar.addAction(self.act_extract)
         bar.addAction(self.act_nup)
         bar.addAction(self.act_split)
+        bar.addAction(self.act_crop)
+        # 填表 / 涂黑 / 标注 同一栏
+        bar.addSeparator()
         bar.addAction(self.act_form)
         bar.addAction(self.act_redact)
         bar.addAction(self.act_annot)
@@ -887,7 +937,10 @@ class MainWindow(QMainWindow):
         self._sig_toolbar_combo = None
         paths_list = sort_signature_paths(list(self.canvas.signature_paths))
         self._sig_toolbar_paths = paths_list
-        if len(paths_list) >= 2:
+        has_pages = bool(self.model.pages)
+        self._sig_toolbar_has_pages = has_pages
+        # 没有打开任何 PDF 页面时不建下拉 combobox：按钮本身禁用且不出现任何签名选项
+        if has_pages and len(paths_list) >= 2:
             menu = QMenu(btn)
             menu.setObjectName("signatureToolMenu")
             holder = QWidget(menu)
@@ -920,6 +973,8 @@ class MainWindow(QMainWindow):
             old_menu.deleteLater()
 
     def _show_signature_toolbar_menu(self) -> None:
+        if not self.act_signature.isEnabled() or not self.model.pages:
+            return
         if self._sig_toolbar_menu is None and len(self.canvas.signature_paths) >= 2:
             self._rebuild_signature_toolbar()
         menu = self._sig_toolbar_menu
@@ -935,10 +990,13 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "还没有设置签名", text)
 
     def _on_toolbar_signature_triggered(self, _checked: bool = False) -> None:
-        """工具栏「签名」按钮：无签名给设置提示；唯一签名直接居中置入当前页。"""
-        paths = list(self.canvas.signature_paths)
+        """工具栏「签名」按钮：无页面/无签名时按钮禁用；唯一签名直接居中置入当前页。"""
+        if not self.model.pages:
+            return
+        if self.canvas.mode != "browse":
+            return
+        paths = sort_signature_paths(list(self.canvas.signature_paths))
         if not paths:
-            self._signature_setup_hint()
             return
         if len(paths) == 1:
             self._place_signature_centered(paths[0])
@@ -1027,6 +1085,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.act_form)
         edit_menu.addAction(self.act_redact)
         edit_menu.addAction(self.act_annot)
+        edit_menu.addAction(self.act_crop)
         edit_menu.addSeparator()
         edit_menu.addAction(self.act_find)
         edit_menu.addSeparator()
@@ -1070,21 +1129,29 @@ class MainWindow(QMainWindow):
         redact = mode == "redact"
         annot = mode == "annot"
         form = mode == "form"
+        crop = mode == "crop"
         has_form = has_pages and self.model.has_fillable_fields()
         self.act_save.setEnabled(has_pages)
         self.act_print.setEnabled(has_pages)
         self.act_close_doc.setEnabled(has_pages)
-        self.act_rot_left.setEnabled(has_sel and not form)
-        self.act_rot_right.setEnabled(has_sel and not form)
-        self.act_delete.setEnabled(has_sel and not redact and not form and not annot)
-        self.act_extract.setEnabled(has_sel and not form)
-        self.act_nup.setEnabled(has_pages and not form)
-        self.act_split.setEnabled(has_pages and not form)
+        self.act_rot_left.setEnabled(has_sel and not form and not crop)
+        self.act_rot_right.setEnabled(has_sel and not form and not crop)
+        self.act_delete.setEnabled(has_sel and not redact and not form and not annot and not crop)
+        self.act_extract.setEnabled(has_sel and not form and not crop)
+        self.act_nup.setEnabled(has_pages and not form and not crop)
+        self.act_split.setEnabled(has_pages and not form and not crop)
         self.act_form.setEnabled(has_form)
         self.act_redact.setEnabled(has_pages)
         self.act_annot.setEnabled(has_pages)
-        # 签名栏与浏览页面右键「签名」一致：只在浏览模式可用；无签名时点击会给设置提示
-        self.act_signature.setEnabled(mode == "browse")
+        self.act_crop.setEnabled(has_pages and not form)
+        # 签名栏与浏览页面右键「签名」一致：必须有页面 + 浏览模式 + 已设置至少一张签名；
+        # 任何一条不满足都置灰，并且没有页面时不出现下拉 combobox。
+        sig_ready = has_pages and mode == "browse" and bool(self.canvas.signature_paths)
+        self.act_signature.setEnabled(sig_ready)
+        if not sig_ready and self._sig_toolbar_menu is not None and self._sig_toolbar_menu.isVisible():
+            self._sig_toolbar_menu.close()
+        if has_pages != self._sig_toolbar_has_pages:
+            self._rebuild_signature_toolbar()
         self._on_annotations_changed(self.canvas.annotation_count())
         # 不在填写模式时：表单条虽然隐藏，计数也要跟当前文档同步（进入时不会先闪一下旧数字）
         if not form:
@@ -1117,7 +1184,14 @@ class MainWindow(QMainWindow):
             self.act_annot.blockSignals(True)
             self.act_annot.setChecked(annot)
             self.act_annot.blockSignals(False)
+        if self.act_crop.isChecked() != crop:
+            self.act_crop.blockSignals(True)
+            self.act_crop.setChecked(crop)
+            self.act_crop.blockSignals(False)
         self.redact_bar.setVisible(redact)
+        if self.crop_bar.isVisible() != crop:
+            self.crop_bar.setVisible(crop)
+            self._activate_central_layout()
         if self.annot_bar.isVisible() != annot:
             self.annot_bar.setVisible(annot)
             self._activate_central_layout()
@@ -1385,7 +1459,8 @@ class MainWindow(QMainWindow):
         if (obj is getattr(self, "_sig_button", None)
                 and event.type() == QEvent.MouseButtonRelease
                 and event.button() == Qt.LeftButton):
-            if len(self.canvas.signature_paths) >= 2:
+            if (self.act_signature.isEnabled() and self.model.pages
+                    and len(self.canvas.signature_paths) >= 2):
                 try:
                     inside = obj.rect().contains(event.position().toPoint())
                 except Exception:  # noqa: BLE001
@@ -1555,6 +1630,9 @@ class MainWindow(QMainWindow):
         if self.canvas.mode == "form":
             self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再旋转")
             return
+        if self.canvas.mode == "crop":
+            self._flash("正在裁剪：请先点「应用裁剪」或按 Esc 退出裁剪再旋转")
+            return
         uids = list(self.canvas.selection)
         self.canvas.rotate_marks(uids, delta)   # 没应用的标密框跟着页面一起转
         self.canvas.rotate_annotations(uids, delta)   # 没应用的标注也跟着页面转
@@ -1566,7 +1644,7 @@ class MainWindow(QMainWindow):
         self._flash("已旋转 90°" if delta else "")
 
     def delete_pages(self) -> None:
-        if not self.canvas.selection or self.canvas.mode in ("redact", "form", "annot"):
+        if not self.canvas.selection or self.canvas.mode in ("redact", "form", "annot", "crop"):
             return
         uids = set(self.canvas.selection)
         count = len(uids)
@@ -1581,6 +1659,11 @@ class MainWindow(QMainWindow):
             if self.canvas.undo_last_annotation():
                 self._flash("已撤销上一条标注（尚未应用到 PDF）")
                 return
+        if self.canvas.mode == "crop":
+            self.canvas.set_mode("browse")
+            self._refresh_actions()
+            self._flash("已退出裁剪模式（未应用的裁剪已丢弃）")
+            return
         if self.canvas.mode == "form":
             pending = self.canvas.form_pending_count()
             self.canvas.set_mode("browse")      # 先退出填写；有没应用的输入就只丢弃、不再往下撤
@@ -1600,6 +1683,11 @@ class MainWindow(QMainWindow):
     def redo(self) -> None:
         if self.canvas.mode == "annot" and self.canvas.annotation_count() > 0:
             self._flash("请先应用或清除未应用的标注，再重做页面操作")
+            return
+        if self.canvas.mode == "crop":
+            self.canvas.set_mode("browse")
+            self._refresh_actions()
+            self._flash("已退出裁剪模式（未应用的裁剪已丢弃）")
             return
         if self.canvas.mode == "form":
             pending = self.canvas.form_pending_count()
@@ -1656,6 +1744,48 @@ class MainWindow(QMainWindow):
         self._on_marks_changed(0)
         self._flash(message)
         self._refresh_actions()
+
+    # ------------------------------------------------------------------ #
+    # 裁剪（V6.5）：Word 式裁剪框，放在工具栏「拆页」后
+    # ------------------------------------------------------------------ #
+    def _set_crop_mode(self, enabled: bool) -> None:
+        if enabled and not self.model.pages:
+            self._refresh_actions()
+            return
+        if enabled:
+            ref = self.canvas.current_ref()
+            self.crop_bar.setVisible(True)
+            self._activate_central_layout()
+            self.canvas.set_mode("crop", ref.uid if ref else None)
+            self._flash("裁剪：拖动四角/四边调整保留范围，框外区域会被裁掉；点「应用裁剪」生效")
+        else:
+            if self.canvas.mode == "crop":
+                self.canvas.set_mode("browse")
+                self._flash("已退出裁剪")
+        self._refresh_actions()
+        self.canvas.setFocus()
+
+    def _reset_crop(self) -> None:
+        if self.canvas.mode != "crop":
+            return
+        self.canvas.reset_crop_rect()
+        self._flash("裁剪范围已重置为整页")
+
+    def _apply_crop(self) -> None:
+        if self.canvas.mode != "crop":
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ok, message = self.canvas.apply_crop()
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("裁剪失败", exc)
+            return
+        QApplication.restoreOverrideCursor()
+        self._flash(message)
+        self._refresh_actions()
+        if ok:
+            self.canvas.setFocus()
 
     # ------------------------------------------------------------------ #
     # 标注（V5.2）
@@ -1758,6 +1888,7 @@ class MainWindow(QMainWindow):
         elif str(self.settings.get("signature_path") or ""):
             self.settings.set("signature_path", "")
             self.settings.save()
+        self._refresh_actions()
 
     def choose_signature(self) -> None:
         """编辑菜单：管理多张签名 PNG（下拉框带缩略图），保存到 signature 目录。"""
@@ -2137,9 +2268,10 @@ class MainWindow(QMainWindow):
             default = self._saved_path
         else:
             infos = list(self.model.docs.values())
-            name = os.path.splitext(infos[0].name)[0] if infos else "合并"
+            name = os.path.splitext(infos[0].name)[0] if infos else "PDF"
             folder = start or (os.path.dirname(infos[0].path) if infos and infos[0].path else "")
-            default = os.path.join(folder, f"{name}-合并.pdf")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            default = os.path.join(folder, f"{name}_修改_{stamp}.pdf")
         signed = bool(self._signed_docs)
         owner_default = self._ensure_signature_edit_password() if signed else ""
         if signed:

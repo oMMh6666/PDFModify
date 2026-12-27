@@ -342,6 +342,32 @@ class Model(QObject):
         self.bump(ref.doc_id, ref.page_no)
         return count
 
+    def crop_page(self, ref: PageRef, visual_rect: tuple[float, float, float, float]) -> bool:
+        """按页面视觉坐标 (x0, y0, x1, y1) 裁剪一页（设置 CropBox），可撤销。"""
+        doc = self.doc_of(ref)
+        if doc is None:
+            return False
+        has_forms = pdfcore.document_has_forms(doc)
+        snap = self.snapshot_path("crop")
+        try:
+            if has_forms:
+                pdfcore.snapshot_document(doc, snap)
+            else:
+                pdfcore.snapshot_page(doc, ref.page_no, snap)
+        except pdfcore.PdfError as exc:
+            _LOG.warning("裁剪快照失败: %s", exc)
+            snap = ""
+        if not pdfcore.crop_page(doc, ref.page_no, fitz.Rect(*visual_rect)):
+            return False
+        if snap:
+            if has_forms:
+                self._push_undo(("docform", [(ref.doc_id, (ref.page_no,), snap)], "裁剪"))
+            else:
+                self._push_undo(("page", ref.doc_id, ref.page_no, snap, "裁剪"))
+            self.historyChanged.emit()
+        self.bump(ref.doc_id, ref.page_no)
+        return True
+
     # ------------------------------------------------------------------ #
     # 表单填写（V5）
     # ------------------------------------------------------------------ #

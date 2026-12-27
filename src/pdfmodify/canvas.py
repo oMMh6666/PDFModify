@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsProxyWidget, QGrap
                                QGraphicsScene, QGraphicsView, QLineEdit, QMenu, QPlainTextEdit)
 
 from . import pdfcore
+from .settings import ANNOT_WIDTH_MAX, ANNOT_WIDTH_MIN
 from .model import Model, PageRef
 from .signature import signature_display_name, sort_signature_paths
 from .pageitem import (MIN_ANNOT_PT, MIN_BOX_PT, Annotation, AnnotationItem, PageItem,
@@ -41,6 +42,8 @@ TEXT_DIM = QColor("#7C828B")
 
 ZOOM_MIN = 0.04
 ZOOM_MAX = 8.0
+MIN_CROP_PT = 12.0          # 裁剪框最小尺寸（pt）
+CROP_HANDLE_PX = 12.0       # 裁剪手柄命中半径（屏幕像素）
 
 
 class Canvas(QGraphicsView):
@@ -93,7 +96,15 @@ class Canvas(QGraphicsView):
         self._text_layouts: dict[tuple[int, int, int, int], PageTextLayout] = {}
         # 文字选区：{"uid", "anchor", "head", "dragging", "active", "press"}
         self._text_sel: dict | None = None
+        # Alt 框选文本：uid -> [(首字符, 末字符), ...]；只选矩形覆盖到的字符（Word 列选择）
+        self._text_objects: dict[str, list[tuple[int, int]]] | None = None
+        # Alt 框选拖动中的选择框（视口坐标）
+        self._text_marquee: dict | None = None
         self._hover_text: bool = False
+        # 裁剪（V6.5）：当前页的保留区域（PageItem 本地显示坐标 pt）
+        self.crop_uid: str = ""
+        self._crop_rect: QRectF | None = None
+        self._crop_drag: dict | None = None
         self.selected_box: RedactBox | None = None
         self.plain_wheel_zoom_enabled: bool = False
         # 填写表单（V5）：进入模式时按页记一份字段快照（原始值），用户的输入/勾选都算
@@ -248,6 +259,18 @@ class Canvas(QGraphicsView):
         self.selection &= set(self.items)
         if self.current_uid not in self.items:
             self.current_uid = self.model.pages[0].uid if self.model.pages else ""
+        # 裁剪状态跟着页面尺寸走：撤销/旋转/重建后重置为整页，别留旧尺寸的框
+        if self.mode == "crop":
+            if self.crop_uid not in self.items:
+                self.crop_uid = self.current_uid
+            crop_page = self.items.get(self.crop_uid)
+            self._crop_drag = None
+            self._crop_rect = (crop_page.page_rect_pt()
+                               if crop_page is not None else None)
+        else:
+            self.crop_uid = ""
+            self._crop_rect = None
+            self._crop_drag = None
         # 丢掉已关闭/已失效页面的文字层缓存
         live_text_keys = {(r.doc_id, r.page_no, self.model.ref_version(r),
                            int(r.rotate) % 360) for r in self.model.pages}
@@ -690,10 +713,31 @@ class Canvas(QGraphicsView):
             ref = self.model.find(sel.get("uid", ""))
             if ref is not None and ref.doc_id == doc_id and ref.page_no == page_no:
                 self._clear_text_selection()
+        if self._text_objects:
+            stale = False
+            for uid in self._text_objects:
+                ref = self.model.find(uid)
+                if ref is not None and ref.doc_id == doc_id and ref.page_no == page_no:
+                    stale = True
+                    break
+            if stale:
+                self._clear_text_selection()
         for item in self.items.values():
             if item.ref.doc_id == doc_id and item.ref.page_no == page_no:
                 item.reset_pixmap()
         self._schedule_render(0)
+        # 页面尺寸可能变化（裁剪/撤销裁剪）：重建几何与布局
+        if any(p.doc_id == doc_id and p.page_no == page_no for p in self.model.pages):
+            refs = [p for p in self.model.pages
+                    if p.doc_id == doc_id and p.page_no == page_no]
+            changed = False
+            for ref in refs:
+                item = self.items.get(ref.uid)
+                if item is not None and item.sync_geometry():
+                    changed = True
+            if changed:
+                self.relayout()
+                self.viewport().update()
 
     # ------------------------------------------------------------------ #
     # 搜索高亮（Ctrl+F）
@@ -812,7 +856,13 @@ class Canvas(QGraphicsView):
         return page, index
 
     def text_selection_range(self) -> tuple[str, int, int] | None:
-        """当前文字选区 → (uid, 起点, 终点)（含两端）；没有选区返回 None。"""
+        """当前单段文字选区 → (uid, 起点, 终点)（含两端）；没有或框选多个对象返回 None。"""
+        if self._text_objects:
+            if len(self._text_objects) == 1:
+                uid, ranges = next(iter(self._text_objects.items()))
+                if len(ranges) == 1 and uid in self.items:
+                    return uid, int(ranges[0][0]), int(ranges[0][1])
+            return None
         sel = self._text_sel
         if not sel or sel.get("uid") not in self.items:
             return None
@@ -827,7 +877,25 @@ class Canvas(QGraphicsView):
         return bool(self.selected_text())
 
     def selected_text(self) -> str:
-        """当前文字选区的纯文字内容（行内原样、跨行换行）。"""
+        """当前文字选区的纯文字内容（行内原样、跨行换行；框选按页面顺序拼接各对象）。"""
+        if self._text_objects:
+            parts: list[str] = []
+            for ref in self.model.pages:
+                ranges = self._text_objects.get(ref.uid)
+                if not ranges:
+                    continue
+                page = self.items.get(ref.uid)
+                if page is None:
+                    continue
+                layout = self._text_layout_for(page.ref)
+                if layout.is_empty():
+                    continue
+                for a, b in sorted(ranges):
+                    lo, hi = layout.clamp_range(a, b)
+                    text = layout.selected_text(lo, hi)
+                    if text:
+                        parts.append(text)
+            return "\n".join(parts)
         sel = self._text_sel
         if not sel:
             return ""
@@ -873,17 +941,30 @@ class Canvas(QGraphicsView):
 
     def _clear_text_selection(self, update: bool = True) -> None:
         sel = self._text_sel
-        if sel is None:
-            return
+        objects = self._text_objects
+        marquee = self._text_marquee
         self._text_sel = None
-        if update:
-            page = self.items.get(sel.get("uid", ""))
+        self._text_objects = None
+        self._text_marquee = None
+        if not update:
+            return
+        uids: set[str] = set()
+        if sel is not None:
+            uids.add(str(sel.get("uid", "")))
+        if objects:
+            uids.update(objects.keys())
+        for uid in uids:
+            page = self.items.get(uid)
             if page is not None:
                 page.update()
+        if marquee is not None:
+            self.viewport().update()
 
     def _begin_text_selection(self, page: PageItem, index: int, pos: QPoint,
                               extend: bool = False) -> None:
         """在字符 index 上按下左键：开始新的文字选区（Shift 可延长原有选区）。"""
+        if self._text_objects:
+            self._clear_text_selection()
         uid = page.ref.uid
         previous = self._text_sel
         anchor = index
@@ -925,33 +1006,107 @@ class Canvas(QGraphicsView):
 
     def paint_text_selection(self, painter: QPainter, uid: str) -> None:
         """PageItem.paint 在画完页面内容之后调用：把文字选区叠在页面上。"""
-        sel = self._text_sel
-        if not sel or sel.get("uid") != uid:
-            return
         page = self.items.get(uid)
         if page is None:
+            return
+        ranges: list[tuple[int, int]] = []
+        sel = self._text_sel
+        if sel and sel.get("uid") == uid:
+            a, b = sorted((int(sel.get("anchor", 0)), int(sel.get("head", 0))))
+            ranges.append((a, b))
+        if self._text_objects and self._text_objects.get(uid):
+            ranges.extend((int(a), int(b)) for a, b in self._text_objects[uid])
+        if not ranges:
             return
         layout = self._text_layout_for(page.ref)
         if layout.is_empty():
             return
-        a, b = sorted((int(sel.get("anchor", 0)), int(sel.get("head", 0))))
-        rects = layout.selection_rects(a, b)
-        if not rects:
-            return
         painter.save()
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(QColor(47, 123, 246, 95)))
-        for rect in rects:
-            painter.drawRect(rect)
+        for a, b in ranges:
+            for rect in layout.selection_rects(a, b):
+                painter.drawRect(rect)
         painter.restore()
+
+    def _text_chars_in_view_rect(self, view_rect: QRect) -> dict[str, list[tuple[int, int]]]:
+        """与视口矩形相交的所有字符（只选框内字符）→ 每段连续字符的首末序号范围。"""
+        chosen: dict[str, list[tuple[int, int]]] = {}
+        marquee_f = QRectF(view_rect)
+        for ref in self.model.pages:
+            page = self.items.get(ref.uid)
+            if page is None:
+                continue
+            page_view = self.mapFromScene(page.sceneBoundingRect()).boundingRect()
+            if not QRectF(page_view).intersects(marquee_f):
+                continue
+            layout = self._text_layout_for(page.ref)
+            if layout.is_empty():
+                continue
+            selected: list[int] = []
+            for char in layout.chars:
+                # 字符矩形和选择框都在视口坐标里比较（已包含页面 /Rotate 与用户旋转）。
+                p0 = self.mapFromScene(page.mapToScene(char.rect.topLeft()))
+                p1 = self.mapFromScene(page.mapToScene(char.rect.bottomRight()))
+                char_view = QRectF(QPointF(p0), QPointF(p1)).normalized()
+                if marquee_f.intersects(char_view):
+                    selected.append(int(char.index))
+            if not selected:
+                continue
+            # 同一行被框到的字符通常连续；按连续 index 合并成范围，复制按阅读顺序拼接。
+            ranges: list[tuple[int, int]] = []
+            start = prev = selected[0]
+            for index in selected[1:]:
+                if index == prev + 1:
+                    prev = index
+                    continue
+                ranges.append((start, prev))
+                start = prev = index
+            ranges.append((start, prev))
+            chosen[ref.uid] = ranges
+        return chosen
+
+    def _finish_text_marquee(self, view_rect: QRect) -> None:
+        """Alt 框选结束：只选中框选矩形覆盖到的字符（只选框内部分，不整块扩选）。"""
+        chosen = self._text_chars_in_view_rect(view_rect)
+        self._clear_text_selection(update=False)
+        if not chosen:
+            self.viewport().update()
+            return
+        self._text_objects = chosen
+        for ref in self.model.pages:
+            ranges = chosen.get(ref.uid)
+            if not ranges:
+                continue
+            page = self.items.get(ref.uid)
+            if page is not None:
+                page.update()
+        count_ranges = sum(len(v) for v in chosen.values())
+        chars = len(self.selected_text())
+        if chars:
+            self.statusMessage.emit(
+                f"已框选 {count_ranges} 段文本，共 {chars} 个字符（Ctrl+C 或右键复制）")
+        self.viewport().update()
+
+    def _alt_text_page(self, pos: QPoint) -> PageItem | None:
+        """Alt 框选：鼠标下的页面有可提取文字（可选项）时返回该页。"""
+        page = self._page_of(self.itemAt(pos))
+        if page is None:
+            return None
+        layout = self._text_layout_for(page.ref)
+        return None if layout.is_empty() else page
 
     def build_browse_context_menu(self, pos: QPoint) -> tuple[QMenu, dict]:
         """浏览模式右键菜单（拆出来便于自检菜单项可用状态）。"""
-        hit = self._text_hit_at(pos) if self._text_sel is None else None
+        hit = self._text_hit_at(pos) if (self._text_sel is None and not self._text_objects) else None
         has_sel = bool(self.selected_text())
         uid = ""
         if hit is not None:
             uid = hit[0].ref.uid
+        elif self._text_objects:
+            page = self._page_of(self.itemAt(pos))
+            uid = (page.ref.uid if page is not None
+                   else next(iter(self._text_objects.keys()), ""))
         elif self._text_sel is not None:
             uid = str(self._text_sel.get("uid", ""))
         else:
@@ -968,7 +1123,7 @@ class Canvas(QGraphicsView):
         act_all = menu.addAction("全选本页文字")
         act_all.setEnabled(bool(layout is not None and not layout.is_empty()))
         act_clear = menu.addAction("取消选择")
-        act_clear.setEnabled(self._text_sel is not None)
+        act_clear.setEnabled(self._text_sel is not None or bool(self._text_objects))
         menu.addSeparator()
         sig_paths = self._available_signature_paths()
         act_sig = menu.addAction("签名")
@@ -1216,7 +1371,7 @@ class Canvas(QGraphicsView):
                 self.annot_color = q.name()
         if width is not None:
             try:
-                self.annot_width = max(0.5, min(20.0, float(width)))
+                self.annot_width = max(ANNOT_WIDTH_MIN, min(ANNOT_WIDTH_MAX, float(width)))
             except (TypeError, ValueError):
                 pass
 
@@ -1278,7 +1433,7 @@ class Canvas(QGraphicsView):
                 changed = True
         if width is not None:
             try:
-                w = max(0.5, min(20.0, round(float(width), 1)))
+                w = max(ANNOT_WIDTH_MIN, min(ANNOT_WIDTH_MAX, round(float(width), 1)))
             except (TypeError, ValueError):
                 w = None
             if w is not None and abs(w - float(ann.width)) > 0.001:
@@ -1994,9 +2149,13 @@ class Canvas(QGraphicsView):
             return
         previous = self.mode
         if mode != "browse":
-            # 文字选区只在浏览模式有效；进入涂黑/标注/填写前清掉
+            # 文字选区只在浏览模式有效；进入涂黑/标注/填写/裁剪前清掉
             self._clear_text_selection()
             self._hover_text = False
+        if previous == "crop" or mode != "crop":
+            self._crop_drag = None
+            self._crop_rect = None
+            self.crop_uid = ""
         if previous == "form":
             self._clear_form_overlays()
         if previous == "annot":
@@ -2045,6 +2204,19 @@ class Canvas(QGraphicsView):
             self._sync_boxes()
             self._sync_annotations()
             self._set_cursor(Qt.CrossCursor)
+        elif mode == "crop":
+            uid = focus_uid or self.current_uid
+            if not uid or uid not in self.items:
+                uid = self.model.pages[0].uid if self.model.pages else ""
+            if uid:
+                self.current_uid = uid
+                self.crop_uid = uid
+                self.select([uid])
+                self.ensure_visible(uid)
+                page = self.items.get(uid)
+                self._crop_rect = page.page_rect_pt() if page is not None else None
+            self._sync_boxes()
+            self._set_cursor(Qt.CrossCursor)
         else:
             self._select_box(None)
             self._select_annotation(None)
@@ -2055,6 +2227,206 @@ class Canvas(QGraphicsView):
         self._vis = None
         self.modeChanged.emit(self.mode)
         self.viewport().update()
+
+    # ------------------------------------------------------------------ #
+    # 裁剪（V6.5）：Word 式裁剪框——四角 + 四边手柄，应用后收窄当前页 CropBox
+    # ------------------------------------------------------------------ #
+    def _crop_page(self) -> PageItem | None:
+        if not self.crop_uid:
+            return None
+        return self.items.get(self.crop_uid)
+
+    def reset_crop_rect(self) -> None:
+        page = self._crop_page()
+        if page is None:
+            self._crop_rect = None
+            return
+        self._crop_rect = page.page_rect_pt()
+        self._crop_drag = None
+        self.viewport().update()
+
+    def set_crop_rect(self, rect: QRectF) -> None:
+        """设置当前页裁剪框（页面本地显示坐标 pt），夹在页面范围内。"""
+        page = self._crop_page()
+        if page is None:
+            return
+        bounds = page.page_rect_pt()
+        r = QRectF(rect).normalized().intersected(bounds)
+        if r.width() < MIN_CROP_PT:
+            r.setWidth(min(MIN_CROP_PT, bounds.width()))
+        if r.height() < MIN_CROP_PT:
+            r.setHeight(min(MIN_CROP_PT, bounds.height()))
+        self._crop_rect = r
+        self.viewport().update()
+
+    def _crop_view_rect(self) -> QRectF | None:
+        page = self._crop_page()
+        if page is None or self._crop_rect is None:
+            return None
+        p0 = self.mapFromScene(page.mapToScene(self._crop_rect.topLeft()))
+        p1 = self.mapFromScene(page.mapToScene(self._crop_rect.bottomRight()))
+        return QRectF(QPointF(p0), QPointF(p1)).normalized()
+
+    def _crop_handle_positions(self) -> dict[str, QPointF]:
+        r = self._crop_view_rect()
+        if r is None:
+            return {}
+        cx, cy = r.center().x(), r.center().y()
+        return {
+            "tl": r.topLeft(), "t": QPointF(cx, r.top()), "tr": r.topRight(),
+            "r": QPointF(r.right(), cy), "br": r.bottomRight(),
+            "b": QPointF(cx, r.bottom()), "bl": r.bottomLeft(),
+            "l": QPointF(r.left(), cy),
+            "move": QPointF(cx, cy),
+        }
+
+    def crop_hit_handle(self, view_pos: QPoint) -> str | None:
+        """视口坐标落在哪个裁剪手柄/框内：四角/四边优先，其次框内移动。"""
+        if self.mode != "crop":
+            return None
+        positions = self._crop_handle_positions()
+        if not positions:
+            return None
+        p = QPointF(view_pos)
+        r = CROP_HANDLE_PX
+        for name in ("tl", "tr", "br", "bl"):
+            h = positions[name]
+            if abs(p.x() - h.x()) <= r and abs(p.y() - h.y()) <= r:
+                return name
+        for name in ("t", "r", "b", "l"):
+            h = positions[name]
+            if abs(p.x() - h.x()) <= r and abs(p.y() - h.y()) <= r:
+                return name
+        rect = self._crop_view_rect()
+        if rect is not None and rect.contains(p):
+            return "move"
+        return None
+
+    def _update_crop_hover(self, pos: QPoint) -> None:
+        if self.mode != "crop":
+            return
+        handle = self.crop_hit_handle(pos)
+        if handle == "tl" or handle == "br":
+            cursor = Qt.SizeFDiagCursor
+        elif handle == "tr" or handle == "bl":
+            cursor = Qt.SizeBDiagCursor
+        elif handle == "l" or handle == "r":
+            cursor = Qt.SizeHorCursor
+        elif handle == "t" or handle == "b":
+            cursor = Qt.SizeVerCursor
+        elif handle == "move":
+            cursor = Qt.SizeAllCursor
+        else:
+            cursor = Qt.CrossCursor
+        self._set_cursor(cursor)
+
+    def _drag_crop(self, pos: QPoint) -> None:
+        state = self._crop_drag
+        if not state:
+            return
+        page: PageItem = state.get("page") or self._crop_page()
+        if page is None:
+            return
+        local = page.mapFromScene(self.mapToScene(pos))
+        origin: QRectF = state["origin"]
+        handle = str(state.get("handle") or "")
+        bounds = page.page_rect_pt()
+        if handle == "move":
+            press = state["press"]
+            dx = local.x() - press.x()
+            dy = local.y() - press.y()
+            rect = QRectF(origin).translated(dx, dy)
+            if rect.left() < bounds.left():
+                rect.moveLeft(bounds.left())
+            if rect.top() < bounds.top():
+                rect.moveTop(bounds.top())
+            if rect.right() > bounds.right():
+                rect.moveRight(bounds.right())
+            if rect.bottom() > bounds.bottom():
+                rect.moveBottom(bounds.bottom())
+            self._crop_rect = rect
+            self.viewport().update()
+            return
+        x0, y0 = origin.left(), origin.top()
+        x1, y1 = origin.right(), origin.bottom()
+        if handle in ("tl", "l", "bl"):
+            x0 = min(local.x(), x1 - MIN_CROP_PT)
+        if handle in ("tr", "r", "br"):
+            x1 = max(local.x(), x0 + MIN_CROP_PT)
+        if handle in ("tl", "t", "tr"):
+            y0 = min(local.y(), y1 - MIN_CROP_PT)
+        if handle in ("bl", "b", "br"):
+            y1 = max(local.y(), y0 + MIN_CROP_PT)
+        x0 = max(bounds.left(), min(x0, bounds.right() - MIN_CROP_PT))
+        y0 = max(bounds.top(), min(y0, bounds.bottom() - MIN_CROP_PT))
+        x1 = max(x0 + MIN_CROP_PT, min(x1, bounds.right()))
+        y1 = max(y0 + MIN_CROP_PT, min(y1, bounds.bottom()))
+        self._crop_rect = QRectF(x0, y0, x1 - x0, y1 - y0)
+        self.viewport().update()
+
+    def _crop_pending_overlays(self, uid: str, new_w: float, new_h: float) -> None:
+        """裁剪后待应用的涂黑框/标注/签名保持原位不动，超出新页面范围的部分直接裁掉。
+
+        裁剪前已放置的组件按页面显示坐标固定下来：不跟随裁剪平移，坐标也不改；
+        裁剪只决定新页面的可见范围（0..new_w, 0..new_h）：
+        - 涂黑框与页面取交集（落在页面外的部分被裁掉）；
+        - 标注/签名不改变几何，只保留还有部分落在新页面内的（绘制时按页面范围裁剪，
+          应用时叠加页本身也只覆盖当前可见页，超出部分自然不可见）。
+        """
+        bounds = QRectF(0.0, 0.0, float(new_w), float(new_h))
+
+        def has_overlap(rect: QRectF) -> bool:
+            inter = QRectF(rect).normalized().intersected(bounds)
+            return inter.width() > 0.5 and inter.height() > 0.5
+
+        marks = self.marks.get(uid)
+        if marks:
+            kept_marks: list[QRectF] = []
+            for m in marks:
+                r = QRectF(m).normalized().intersected(bounds)
+                if r.width() >= 2.0 and r.height() >= 2.0:
+                    kept_marks.append(r)
+            self.marks[uid] = kept_marks
+
+        anns = self.annotations.get(uid)
+        if anns:
+            kept_anns = [ann for ann in anns if has_overlap(ann.visual_bbox())]
+            if len(kept_anns) != len(anns) and self.selected_annotation is not None:
+                if self.selected_annotation.uid == uid:
+                    self.selected_annotation = None
+            self.annotations[uid] = kept_anns
+
+        sigs = self.signatures.get(uid)
+        if sigs:
+            kept_sigs = [sig for sig in sigs if has_overlap(sig.visual_bbox())]
+            if len(kept_sigs) != len(sigs) and self.selected_signature is not None:
+                if self.selected_signature.uid == uid:
+                    self.selected_signature = None
+            self.signatures[uid] = kept_sigs
+
+    def apply_crop(self) -> tuple[bool, str]:
+        """把当前页裁剪框应用到 PDF（只改当前页 CropBox），成功后退出裁剪模式。"""
+        page = self._crop_page()
+        if page is None or self._crop_rect is None:
+            return False, "没有可裁剪的页面"
+        bounds = page.page_rect_pt()
+        rect = QRectF(self._crop_rect).normalized().intersected(bounds)
+        if rect.width() < MIN_CROP_PT or rect.height() < MIN_CROP_PT:
+            return False, "裁剪范围太小，请拖动手柄调整后再应用"
+        if (abs(rect.left() - bounds.left()) < 0.5 and abs(rect.top() - bounds.top()) < 0.5
+                and abs(rect.right() - bounds.right()) < 0.5
+                and abs(rect.bottom() - bounds.bottom()) < 0.5):
+            return False, "裁剪范围与当前页面相同，请拖动手柄调整后再应用"
+        x, y, w, h = self._display_to_visual(page.ref, rect)
+        ok = self.model.crop_page(page.ref, (x, y, x + w, y + h))
+        if not ok:
+            return False, "裁剪没有生效（范围相同或过小）"
+        uid = page.ref.uid
+        self._crop_pending_overlays(uid, rect.width(), rect.height())
+        self.rebuild()
+        self.set_mode("browse")
+        self.ensure_visible(uid)
+        return True, "已裁剪当前页面（Ctrl+Z 可撤销）"
 
     # ------------------------------------------------------------------ #
     # 填写表单（V5）
@@ -2590,7 +2962,7 @@ class Canvas(QGraphicsView):
         self.viewport().setCursor(shape)
 
     def _mode_cursor(self):
-        return Qt.CrossCursor if self.mode in ("redact", "annot") else Qt.ArrowCursor
+        return Qt.CrossCursor if self.mode in ("redact", "annot", "crop") else Qt.ArrowCursor
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
@@ -2612,6 +2984,23 @@ class Canvas(QGraphicsView):
             super().mousePressEvent(event)
             if not any(w.hasFocus() for w in self._form_widget_index):
                 self.setFocus()
+            event.accept()
+            return
+
+        if self.mode == "crop":
+            if self._crop_rect is None:
+                self._crop_page() and self.reset_crop_rect()
+            handle = self.crop_hit_handle(pos)
+            page = self._crop_page()
+            if handle and page is not None and self._crop_rect is not None:
+                self._crop_drag = {
+                    "handle": handle,
+                    "origin": QRectF(self._crop_rect),
+                    "press": page.mapFromScene(self.mapToScene(pos)),
+                    "page": page,
+                }
+                if handle == "move":
+                    self._set_cursor(Qt.SizeAllCursor)
             event.accept()
             return
 
@@ -2783,6 +3172,17 @@ class Canvas(QGraphicsView):
                 return
             if self.selected_signature is not None:
                 self._select_signature(None)
+            # V6.5：按住 Alt 在可提取文字的页面上拖动 = 框选文字（只选框内字符，可跨页/跨列）
+            if modifiers & Qt.AltModifier:
+                alt_page = self._alt_text_page(pos)
+                if alt_page is not None:
+                    self._clear_text_selection()
+                    self._text_marquee = {"press": pos, "rect": QRect(pos, pos),
+                                          "dragging": True}
+                    self._set_cursor(Qt.IBeamCursor)
+                    self.setFocus(Qt.MouseFocusReason)
+                    event.accept()
+                    return
             # V6.1：按在文字上 → 开始拖选文字（Ctrl 按下时仍保留"加选页面"的老含义）
             if not (modifiers & Qt.ControlModifier):
                 local = page.mapFromScene(scene_pos)
@@ -2824,6 +3224,23 @@ class Canvas(QGraphicsView):
             self._panning = pos
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+
+        if self._crop_drag is not None:
+            self._drag_crop(pos)
+            event.accept()
+            return
+        if self.mode == "crop":
+            self._update_crop_hover(pos)
+            event.accept()
+            return
+
+        if self._text_marquee is not None and self._text_marquee.get("dragging"):
+            state = self._text_marquee
+            state["rect"] = QRect(state["press"], pos).normalized()
+            self._set_cursor(Qt.IBeamCursor)
+            self.viewport().update()
             event.accept()
             return
 
@@ -2997,7 +3414,7 @@ class Canvas(QGraphicsView):
         if self.mode == "annot":
             self._update_annot_hover(pos)
 
-        self._update_hover_check(pos)
+        self._update_hover_check(pos, alt=bool(event.modifiers() & Qt.AltModifier))
         super().mouseMoveEvent(event)
 
     def _update_annot_hover(self, pos: QPoint) -> None:
@@ -3030,11 +3447,14 @@ class Canvas(QGraphicsView):
                 return
         self._set_cursor(Qt.CrossCursor)
 
-    def _update_hover_check(self, pos: QPoint) -> None:
-        """浏览态悬停：签名手柄/签名 > 勾选框手形 > 文字 I 形光标 > 标准箭头。"""
+    def _update_hover_check(self, pos: QPoint, alt: bool = False) -> None:
+        """浏览态悬停：签名手柄/签名 > 勾选框手形 > 文字 I 形光标 > 标准箭头。
+
+        按住 Alt 且鼠标下的页面有可提取文字时，光标仍保持 I 形（便于直接按下框选文本）。
+        """
         dragging_text = bool(self._text_sel and self._text_sel.get("dragging"))
         busy = bool(self._drag or self._band or self._panning or dragging_text
-                    or self._sig_drag or self._sig_transform)
+                    or self._sig_drag or self._sig_transform or self._text_marquee)
         sig_cursor = None
         if self.mode == "browse" and not busy:
             scene_pos = self.mapToScene(pos)
@@ -3061,6 +3481,8 @@ class Canvas(QGraphicsView):
         else:
             uid = self._checkbox_at(pos)
             over_text = False if uid else (self._text_hit_at(pos) is not None)
+            if not over_text and not uid and alt:
+                over_text = self._alt_text_page(pos) is not None
         changed = (uid != self._hover_check) or (over_text != self._hover_text)
         self._hover_check = uid
         self._hover_text = over_text
@@ -3099,6 +3521,25 @@ class Canvas(QGraphicsView):
             self._set_cursor(self._mode_cursor())
             self._hover_check = None       # 重新判定悬停，光标该是手就还是手
             self._update_hover_check(event.position().toPoint())
+            event.accept()
+            return
+
+        if self._crop_drag is not None:
+            self._crop_drag = None
+            self._update_crop_hover(event.position().toPoint())
+            event.accept()
+            return
+
+        if self._text_marquee is not None:
+            state = self._text_marquee
+            self._text_marquee = None
+            rect: QRect = state.get("rect") or QRect(state["press"], state["press"])
+            if rect.width() >= 2 and rect.height() >= 2:
+                self._finish_text_marquee(rect)
+            else:
+                self._clear_text_selection()
+            self._update_hover_check(event.position().toPoint(),
+                                     alt=bool(event.modifiers() & Qt.AltModifier))
             event.accept()
             return
 
@@ -3466,12 +3907,16 @@ class Canvas(QGraphicsView):
             if self.delete_selected_signature():
                 event.accept()
                 return
+        if event.key() == Qt.Key_Escape and self.mode == "crop":
+            self.set_mode("browse")
+            event.accept()
+            return
         if event.key() == Qt.Key_Escape and self.mode == "browse":
             if self.selected_signature is not None:
                 self.clear_signature_selection()
                 event.accept()
                 return
-            if self._text_sel is not None:
+            if self._text_sel is not None or self._text_objects:
                 self._clear_text_selection()
                 event.accept()
                 return
@@ -3508,6 +3953,67 @@ class Canvas(QGraphicsView):
     # ------------------------------------------------------------------ #
     # 前景绘制
     # ------------------------------------------------------------------ #
+    def _paint_crop_overlay(self, painter: QPainter) -> None:
+        """裁剪框：框外压暗；四角 L 形粗线 + 四边中点短粗条，中间留出间隙（Word 风格）。"""
+        page = self._crop_page()
+        crop_view = self._crop_view_rect()
+        if self.mode != "crop" or page is None or crop_view is None:
+            return
+        page_view = QRectF(self.mapFromScene(page.sceneBoundingRect()).boundingRect())
+        r = crop_view.intersected(page_view)
+        if r.width() <= 1.0 or r.height() <= 1.0:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # 框外压暗（页面内、裁剪框外）
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(0, 0, 0, 110)))
+        if r.top() > page_view.top():
+            painter.drawRect(QRectF(page_view.left(), page_view.top(),
+                                    page_view.width(), r.top() - page_view.top()))
+        if r.bottom() < page_view.bottom():
+            painter.drawRect(QRectF(page_view.left(), r.bottom(),
+                                    page_view.width(), page_view.bottom() - r.bottom()))
+        if r.left() > page_view.left():
+            painter.drawRect(QRectF(page_view.left(), r.top(),
+                                    r.left() - page_view.left(), r.height()))
+        if r.right() < page_view.right():
+            painter.drawRect(QRectF(r.right(), r.top(),
+                                    page_view.right() - r.right(), r.height()))
+
+        # 颜色随深浅模式切换：浅色模式深墨线，深色模式亮线；各带一层反色描边保证任何页面上都清楚
+        if self._light:
+            main, halo = QColor("#111827"), QColor(255, 255, 255, 210)
+        else:
+            main, halo = QColor("#F8FAFC"), QColor(12, 18, 28, 220)
+        left, top, right, bottom = r.left(), r.top(), r.right(), r.bottom()
+        cx, cy = r.center().x(), r.center().y()
+        arm = max(14.0, min(30.0, min(r.width(), r.height()) * 0.22))
+        bar = max(9.0, min(18.0, min(r.width(), r.height()) * 0.12))
+        corner_lines = (
+            ((left, top + arm), (left, top), (left + arm, top)),
+            ((right - arm, top), (right, top), (right, top + arm)),
+            ((right, bottom - arm), (right, bottom), (right - arm, bottom)),
+            ((left + arm, bottom), (left, bottom), (left, bottom - arm)),
+        )
+        edge_lines = (
+            ((cx - bar, top), (cx + bar, top)),
+            ((cx - bar, bottom), (cx + bar, bottom)),
+            ((left, cy - bar), (left, cy + bar)),
+            ((right, cy - bar), (right, cy + bar)),
+        )
+        for color, width in ((halo, 7.0), (main, 4.0)):
+            pen = QPen(color, width)
+            pen.setCapStyle(Qt.SquareCap)
+            pen.setJoinStyle(Qt.MiterJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            for pts in corner_lines:
+                painter.drawPolyline([QPointF(x, y) for x, y in pts])
+            for p0, p1 in edge_lines:
+                painter.drawLine(QPointF(*p0), QPointF(*p1))
+        painter.restore()
+
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
         painter.save()
         painter.setWorldMatrixEnabled(False)
@@ -3561,6 +4067,14 @@ class Canvas(QGraphicsView):
             painter.setPen(QPen(ACCENT, 1.0, Qt.DashLine))
             painter.setBrush(QBrush(ACCENT_SOFT))
             painter.drawRect(self._band["rect"])
+
+        if self._text_marquee is not None:
+            painter.setPen(QPen(ACCENT, 1.2, Qt.DashLine))
+            painter.setBrush(QBrush(QColor(47, 123, 246, 45)))
+            painter.drawRect(self._text_marquee["rect"])
+
+        if self.mode == "crop":
+            self._paint_crop_overlay(painter)
 
         if self._annot_new is not None:
             state = self._annot_new

@@ -306,6 +306,8 @@ class AnnotationItem(QGraphicsObject):
 
         pivot = ann.pivot()
         painter.save()
+        # 裁剪后页面变小：待应用标注保持原坐标不动，只绘制留在当前页面范围内的部分。
+        painter.setClipRect(self.page.page_rect_pt())
         if abs(norm_angle(ann.rotation)) >= 1e-6:
             painter.translate(pivot)
             painter.rotate(ann.rotation)
@@ -533,6 +535,8 @@ class SignatureItem(QGraphicsObject):
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         pivot = sig.pivot()
         painter.save()
+        # 裁剪后页面变小：待应用签名保持原坐标不动，只绘制留在当前页面范围内的部分。
+        painter.setClipRect(self.page.page_rect_pt())
         if abs(norm_angle(sig.rotation)) >= 1e-6:
             painter.translate(pivot)
             painter.rotate(sig.rotation)
@@ -894,6 +898,9 @@ class RedactBox(QGraphicsObject):
 
     # ---- 绘制 ----
     def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.save()
+        # 裁剪后页面变小：待应用涂黑框只绘制留在当前页面范围内的部分。
+        painter.setClipRect(self.page.page_rect_pt())
         painter.setRenderHint(QPainter.Antialiasing, True)
         # 预览就按"真黑块"来画（留一点点透，方便确认压到了什么）
         painter.fillRect(self._rect, QColor(0, 0, 0, 215))
@@ -911,3 +918,4 @@ class RedactBox(QGraphicsObject):
             painter.setBrush(QBrush(QColor("#FFFFFF")))
             for _name, hx, hy in self.handle_points():
                 painter.drawRect(QRectF(hx - HANDLE_PT, hy - HANDLE_PT, HANDLE_PT * 2, HANDLE_PT * 2))
+        painter.restore()

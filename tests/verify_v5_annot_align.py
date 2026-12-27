@@ -258,6 +258,26 @@ def main() -> int:
                       f"Δ={d:.2f} vbox=({vbox.x0:.1f},{vbox.y0:.1f},{vbox.x1:.1f},{vbox.y1:.1f})")
         doc.close()
 
+    print("\n== E. 文本标注应用后宽度与画布一致（所见即所得） ==")
+    text = "中文English混合测试"
+    tw, _th = annotation_text_size(text, 20.0)
+    doc = fitz.open()
+    pg = doc.new_page(width=420, height=220)
+    n = pdfcore.apply_page_annotations(doc, 0, [
+        {"shape": "text", "pos": (30, 80), "text": text, "color": "#8E24AA",
+         "width": 5.0, "rotation": 0},
+    ])
+    pg = doc.load_page(0)
+    _line, span = find_span(pg, "中文")
+    pdf_w = fitz.Rect(span["bbox"]).width if span is not None else 0.0
+    check("应用标注后导出文本宽度与画布内容框一致（不再被拉宽）",
+          n == 1 and span is not None and abs(pdf_w - tw) <= max(2.0, tw * 0.04),
+          f"canvas={tw:.1f} pdf={pdf_w:.1f}")
+    font_names = " ".join(str(f[3]) for f in pg.get_fonts())
+    check("文本标注使用与画布相同的微软雅黑字体",
+          "YaHei" in font_names or "Microsoft" in font_names, font_names)
+    doc.close()
+
     print(f"\n结果：通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     if FAIL:
         print("失败项：")

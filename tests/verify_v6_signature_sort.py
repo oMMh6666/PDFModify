@@ -100,6 +100,10 @@ def main() -> None:
         win.resize(1100, 820)
         win.show()
         pump(150)
+        check("未打开页面时不出现工具栏签名下拉 combobox",
+              win._sig_toolbar_combo is None)
+        win.open_files([os.path.join(ROOT, "tests", "samples", "sample_A.pdf")], -1)
+        pump(250)
 
         combo = win._sig_toolbar_combo
         check("多签名时工具栏下拉 combobox 存在且数量正确",
@@ -133,6 +137,13 @@ def main() -> None:
         sub_names = [a.text() for a in submenu.actions()] if submenu is not None else []
         check("右键「签名」下级菜单同样按文件名升序",
               sub_names == expected_display, str(sub_names))
+
+        # 关闭文档后回到无页面状态：按钮置灰且下拉 combobox 消失
+        win.close_document()
+        pump(150)
+        check("关闭文档后签名按钮禁用且下拉 combobox 消失",
+              not win.model.pages and not win.act_signature.isEnabled()
+              and win._sig_toolbar_combo is None and win._sig_toolbar_menu is None)
         win.close()
         pump(80)
     finally:

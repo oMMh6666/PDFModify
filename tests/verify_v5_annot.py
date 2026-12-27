@@ -214,8 +214,9 @@ def ui_tests() -> None:
             cur.append(b.text() if b is not None else a.text())
     if cur:
         groups.append(tuple(cur))
-    check("分组：删页/提取/拼版/拆页/填表/涂黑/标注 同一栏",
-          ("删页", "提取", "拼版", "拆页", "填表", "涂黑", "标注") in groups, str(groups))
+    check("分组：删页/提取/拼版/拆页/裁剪 一栏；填表/涂黑/标注 同一栏；签名单独一栏",
+          ("删页", "提取", "拼版", "拆页", "裁剪") in groups
+          and ("填表", "涂黑", "标注") in groups and ("签名",) in groups, str(groups))
     check("act_annot 存在、checkable、有图标，未打开文档时禁用",
           win.act_annot.isCheckable() and not win.act_annot.icon().isNull() and not win.act_annot.isEnabled())
     edit_texts = []
@@ -259,11 +260,11 @@ def ui_tests() -> None:
           and abs(win.annot_width_spin.value() - 3.0) < 0.01
           and win.annot_width_spin.suffix().strip() == "pt",
           f"spin={win.annot_width_spin.value()} suffix={win.annot_width_spin.suffix()!r}")
-    check("粗细范围 0.5–20 pt，步进可拖可输",
+    check("粗细范围 0.5–100 pt，步进可拖可输",
           abs(win.annot_width_slider.minimum() - 5) <= 1
-          and abs(win.annot_width_slider.maximum() - 200) <= 1
+          and abs(win.annot_width_slider.maximum() - 1000) <= 1
           and abs(win.annot_width_spin.minimum() - 0.5) < 0.01
-          and abs(win.annot_width_spin.maximum() - 20.0) < 0.01,
+          and abs(win.annot_width_spin.maximum() - 100.0) < 0.01,
           f"slider={win.annot_width_slider.minimum()}..{win.annot_width_slider.maximum()}")
 
     print("\n[3. 拖画：矩形 / 椭圆 / 箭头；点页输入文本]")
@@ -326,6 +327,11 @@ def ui_tests() -> None:
     check("横向拖滑条到 8.0 → 手动输入框同步 8.0、画布样式 8.0",
           abs(win.annot_width_spin.value() - 8.0) < 0.01 and abs(c.annot_width - 8.0) < 0.01,
           f"spin={win.annot_width_spin.value()} canvas={c.annot_width}")
+    win.annot_width_spin.setValue(100.0)  # 手动输入上限
+    pump(80)
+    check("手动输入 100 → 滑条同步到 1000、画布样式 100",
+          win.annot_width_slider.value() == 1000 and abs(c.annot_width - 100.0) < 0.01,
+          f"slider={win.annot_width_slider.value()} canvas={c.annot_width}")
     win.annot_width_spin.setValue(6.5)  # 手动输入
     pump(80)
     check("手动输入 6.5 → 滑条同步到 65、画布样式 6.5",

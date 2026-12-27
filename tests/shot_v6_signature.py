@@ -1,14 +1,14 @@
-"""V6 真实界面截图：签名功能演示（全部为虚构示例，用于 README / Release 说明）。
+"""V6 界面截图：签名功能演示（全部为虚构示例，用于 README / Release 说明）。
 
-生成三张虚构的带透明通道 PNG 签名 + 一份虚构的合同签署页 PDF，
-在独立演示目录（系统盘根目录下的 PDFModifyDemo）中运行，截图后清理演示目录。
-不会读取、复制或展示用户本机 signature 目录里的任何真实签名/公章。
+生成虚构的带透明通道 PNG 签名/盖章素材到 tests\\demo\\signatures（素材永久保留），
+再生成一份虚构的《合同签署页》样张，在独立演示目录运行并截图。
 
 运行：.venv\\Scripts\\python.exe tests\\shot_v6_signature.py
 输出：docs\\img\\v6-signature-dialog.png
       docs\\img\\v6-signature-dropdown.png
       docs\\img\\v6-signature-place.png
       docs\\img\\v6-signature-applied.png
+      tests\\demo\\signatures\\*.png（虚构示例签名/印章素材）
 """
 from __future__ import annotations
 
@@ -37,6 +37,9 @@ from pdfmodify.theme import apply_palette, system_theme  # noqa: E402
 
 SHOTS = os.path.join(ROOT, "docs", "img")
 DEMO_ROOT = os.path.join(os.environ.get("SystemDrive", "D:") + os.sep, "PDFModifyDemo")
+# 虚构签名/盖章素材固定保存在仓库 tests\demo\signatures，后续截图和测试直接复用
+SIG_ASSETS = os.path.join(HERE, "demo", "signatures")
+# 截图演示运行时放在通用演示目录，避免对话框里出现本机工程路径
 DEMO_SIG_DIR = os.path.join(DEMO_ROOT, "signature")
 DEMO_PDF = os.path.join(DEMO_ROOT, "示例合同-签名演示.pdf")
 KAI = r"C:\Windows\Fonts\simkai.ttf"
@@ -72,6 +75,26 @@ def make_demo_signatures(folder: str) -> list[str]:
         path = os.path.join(folder, filename)
         img.save(path, format="PNG")
         out.append(path)
+
+    def make_stamp(filename: str, text: str, color, subtext: str) -> None:
+        """虚构的合格/通过类盖章素材：透明底 PNG，明确带示例小字，不作真实公章。"""
+        img = Image.new("RGBA", (320, 180), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([8, 8, 312, 172], radius=16, outline=color, width=9)
+        draw.rounded_rectangle([22, 22, 298, 158], radius=10, outline=color, width=2)
+        font = ImageFont.truetype(KAI, 76)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        draw.text(((320 - tw) / 2 - bbox[0], 26 - bbox[1]), text, font=font, fill=color)
+        small = ImageFont.truetype(MSYH, 19)
+        sb = draw.textbbox((0, 0), subtext, font=small)
+        draw.text(((320 - (sb[2] - sb[0])) / 2 - sb[0], 124 - sb[1]), subtext,
+                  font=small, fill=color)
+        img.save(os.path.join(folder, filename), format="PNG")
+
+    make_stamp("合格.png", "合格", (196, 36, 36, 238), "示例印章 · DEMO")
+    make_stamp("通过.png", "通过", (22, 102, 166, 238), "示例印章 · DEMO")
+    make_stamp("已审.png", "已审", (34, 128, 82, 238), "示例印章 · DEMO")
 
     # 虚构的「示例签章」：矩形双线框 + 明确写有“示例”，不是任何真实公章
     img = Image.new("RGBA", (300, 170), (0, 0, 0, 0))
@@ -134,7 +157,7 @@ def make_demo_pdf(path: str) -> str:
     page.draw_line((326, 720), (524, 720), color=(0.55, 0.58, 0.63), width=1.0)
 
     page.draw_rect(fitz.Rect(56, 770, 539, 806), color=(0.86, 0.88, 0.92), fill=(0.96, 0.97, 0.99), width=0.8)
-    page.insert_text((68, 792), "演示样张 · 不含任何真实个人签名、图片或公章", fontname="yh",
+    page.insert_text((68, 792), "演示样张 · 单位、人员与内容均为虚构示例", fontname="yh",
                      fontfile=MSYH, fontsize=10, color=gray)
     doc.save(path)
     doc.close()
@@ -174,8 +197,13 @@ def main() -> int:
     apply_palette(app, system_theme())
     if os.path.isdir(DEMO_ROOT):
         shutil.rmtree(DEMO_ROOT, ignore_errors=True)
+    os.makedirs(DEMO_ROOT, exist_ok=True)
+    os.makedirs(SIG_ASSETS, exist_ok=True)
+    make_demo_signatures(SIG_ASSETS)
     os.makedirs(DEMO_SIG_DIR, exist_ok=True)
-    make_demo_signatures(DEMO_SIG_DIR)
+    for name in os.listdir(SIG_ASSETS):
+        if name.lower().endswith(".png"):
+            shutil.copy2(os.path.join(SIG_ASSETS, name), os.path.join(DEMO_SIG_DIR, name))
     make_demo_pdf(DEMO_PDF)
 
     orig_sig_dir = paths.signature_dir
