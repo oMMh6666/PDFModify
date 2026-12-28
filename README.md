@@ -149,23 +149,25 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 
 V7 以 V6 为基础，功能不变，只做“点图标 → 界面出来”的提速：目录版从约 1.5 秒降到约 0.3 秒（重装后首次约 0.5~0.9 秒）。主要改动：
 
+- **signature 目录后台懒加载（V7.1）**：启动不再同步扫描/解码 `signature\` 里的全部 PNG（35 张实测约 660ms，会把首屏拖到约 1 秒）；窗口先显示，随后后台线程校验/迁移签名文件，真正置入或显示缩略图时才按需解码对应的图片（坏图在置入时提示无法读取）。
+
 - **去掉样式表里的多字体族回退**：`QWidget { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }` 会让 Qt 在第一次 polish 时枚举全部字体回退方案，白卡约 550ms 才出窗口；改成单字体族后走快速路径（缺字时 Qt 仍会自动找系统后备字体）。
 - **PyMuPDF 延迟导入**：`fitz` 只在打开/渲染/导出 PDF 时才加载（`src/pdfmodify/_lazy.py` 的 `LazyModule` 代理），启动空窗口不加载它。
 - **对话框、打印预览延迟导入**：`dialogs`（保存/拼版/拆分/密码/签名/JPG 导出）和 `printpreview`（含 `QtPrintSupport`）只有点菜单/工具栏时才导入；`mainwindow` 用模块级 `__getattr__` 懒加载，`from pdfmodify.mainwindow import SaveDialog` 等旧写法与测试替身仍然有效。
 - **应用图标缓存**：`app_icon()` 只读一次多尺寸 PNG，`main` 与主窗口共用。
 - **启动计时开关**：设置环境变量 `PDFMODIFY_PROFILE=1` 后，各阶段（含 PyInstaller 引导、import、QApplication、MainWindow、show、首帧）耗时按“进程创建至今毫秒数”写到 `%TEMP%\pdfmodify_startup.log`，平时零开销。
 
-> 追求启动速度请用目录版 `PDFModify.exe`（`delivery\PDFModify\`）；单文件版每次启动都要自解压到 `%TEMP%`，天然慢 2~4 秒。
+> 请使用目录版 `PDFModify.exe`（`delivery\PDFModify\`）；已不再提供单文件 exe 版本。
 
 ## 下载与运行
 
 Windows 10 / 11，免安装：
 
-1. 到 [Releases](../../releases) 下载最新的 `PDFModify-7.0.0-win64.zip`（目录版约 112MB 解压后；单文件版约 60MB）；
-2. 解压到任意目录，双击 `PDFModify.exe`（目录版直接启动；单文件版首次启动会自解压到 `%TEMP%`，约 2~4 秒，之后快很多）；
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify_V7.1.0.zip`（目录版，解压后约 119MB，仅提供目录版 zip）；
+2. 解压得到一级目录 `PDFModify_V7.1.0\`，双击其中的 `PDFModify.exe` 直接启动；
 3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
 
-也可以自行打包（见下方「从源码构建」）；`build.py` 默认出目录版（启动更快），`build.py --single` 出单文件 exe。
+也可以自行打包（见下方「从源码构建」）；`build.py` 只打目录版并生成一级目录为 `PDFModify_V版本号\` 的发布 zip（不再提供单文件 exe）。
 
 ## 快捷键
 
@@ -201,8 +203,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe src\main.py
 
 # 打包成目录版：delivery\PDFModify\（PDFModify.exe + _internal\ + config\）
+# 同时生成 delivery\PDFModify_V<版本号>.zip（压缩包内一级目录 PDFModify_V<版本号>\）
 .\.venv\Scripts\python.exe build.py
-.\.venv\Scripts\python.exe build.py --single   # 单文件 exe，首次启动慢一些
 
 # 打包后核心层自检，结果写到 exe 同目录的 smoke_report.txt
 delivery\PDFModify\PDFModify.exe --smoke

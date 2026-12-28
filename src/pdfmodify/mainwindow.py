@@ -8,7 +8,7 @@ import string
 import traceback
 from datetime import datetime
 
-from PySide6.QtCore import (QEvent, QPoint, QRect, QRectF, QSize, QStandardPaths, Qt, QTimer)
+from PySide6.QtCore import (QEvent, QPoint, QRect, QRectF, QSize, QStandardPaths, Qt, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
@@ -65,6 +65,9 @@ def _rects_close(a: QRectF, b: QRectF, tol: float = 1.0) -> bool:
 
 
 class MainWindow(QMainWindow):
+    # V7.1：signature 目录后台加载完成（代次, 可用路径列表, 旧版 signature_path 迁移后的路径）
+    signatureLibraryLoaded = Signal(int, list, str)
+
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
@@ -73,6 +76,10 @@ class MainWindow(QMainWindow):
         self._saved_path: str = ""
         self._edit_count = 0
         self._baseline = 0
+        # 签名（V7.1）：library 改为窗口出来之后后台线程加载（校验/迁移/解码都不占首屏）
+        self._sig_library_gen = 0
+        self._sig_library_ready = False
+        self._sig_library_thread = None
         # 签名（V6.2）：置入过签名的文档集合；保存时自动补上编辑密码并随 PDF 写入
         self._signed_docs: set[int] = set()
         self._signature_edit_pw: str = ""
@@ -135,7 +142,9 @@ class MainWindow(QMainWindow):
         self.canvas.plain_wheel_zoom_enabled = bool(settings.get("plain_wheel_zoom"))
         self.canvas.set_annotation_style(shape=self._annot_shape, color=self._annot_color,
                                          width=self._annot_width)
-        self.canvas.set_signature_paths(self._load_signature_library())
+        # V7.1：启动这里不再同步扫描/解码 signature 目录（35 张签名实测要 ~660ms），
+        # 先给空列表把界面画出来，窗口显示后由后台线程加载再回填
+        self.canvas.set_signature_paths([])
 
         central = QWidget(self)
         layout = QVBoxLayout(central)
@@ -193,6 +202,7 @@ class MainWindow(QMainWindow):
         self.model.contentChanged.connect(lambda *_: self._on_search_content_changed())
         # 撤销栈一变就同步「撤销/重做」按钮与 Ctrl+Z / Ctrl+Y 的可用状态
         self.model.historyChanged.connect(self._refresh_actions)
+        self.signatureLibraryLoaded.connect(self._on_signature_library_loaded)
 
         self.search_bar.setVisible(False)
         self.redact_bar.setVisible(False)
@@ -207,6 +217,8 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
         self._update_status()
         QTimer.singleShot(0, lambda: self.canvas.setFocus())
+        # V7.1：首帧事件循环一开始就起后台线程加载签名库，不阻塞界面显示
+        QTimer.singleShot(0, self._start_signature_library_load)
 
     # ------------------------------------------------------------------ #
     # 界面搭建
@@ -1907,7 +1919,7 @@ class MainWindow(QMainWindow):
     # 签名（V6.2 / V6.3）：多张签名 PNG 保存在 <程序目录>/signature 下
     # ------------------------------------------------------------------ #
     def _load_signature_library(self) -> list[str]:
-        """启动时加载签名目录；旧版 signature_path 指向目录外的有效 PNG 自动复制进来。"""
+        """（同步版，保留给旧调用/测试）加载签名目录；旧版 signature_path 指向目录外的有效 PNG 自动复制进来。"""
         folder = paths.signature_dir()
         saved = str(self.settings.get("signature_path") or "")
         if saved:
@@ -1925,19 +1937,78 @@ class MainWindow(QMainWindow):
                         self.settings.save()
         return list_signature_files(folder)
 
-    def _refresh_signature_library(self, selected: str = "") -> None:
-        library = list_signature_files(paths.signature_dir())
+    def _start_signature_library_load(self) -> None:
+        """V7.1：窗口先显示，signature 目录的扫描/校验/迁移/解码放到后台线程。"""
+        if self._sig_library_ready:
+            return
+        import threading
+
+        gen = self._sig_library_gen
+        folder = paths.signature_dir()
+        saved = str(self.settings.get("signature_path") or "")
+        thread = threading.Thread(target=self._signature_library_worker, args=(gen, folder, saved),
+                                  name="PDFModify-SignatureLoad", daemon=True)
+        self._sig_library_thread = thread
+        thread.start()
+
+    def _signature_library_worker(self, gen: int, folder: str, saved: str) -> None:
+        """后台线程：只做文件和图片校验（QImage 解码，不碰任何界面控件）。"""
+        migrated = ""
+        try:
+            if saved:
+                saved_native = native_path(saved)
+                if validate_signature_png(saved_native)[0]:
+                    try:
+                        same_dir = (os.path.normcase(os.path.dirname(os.path.abspath(saved_native)))
+                                    == os.path.normcase(os.path.abspath(folder)))
+                    except OSError:
+                        same_dir = False
+                    if not same_dir:
+                        migrated_path, _error = import_signature_png(saved_native, folder)
+                        if migrated_path:
+                            migrated = migrated_path
+            library = list_signature_files(folder)
+        except Exception:  # noqa: BLE001
+            library = []
+        try:
+            self.signatureLibraryLoaded.emit(gen, list(library), migrated)
+        except RuntimeError:
+            pass  # 窗口/程序已经退出，信号目标已销毁
+
+    def _on_signature_library_loaded(self, gen: int, library: list, migrated: str) -> None:
+        """后台签名库加载完成（主线程）：回到界面线程里回填画布和工具栏。"""
+        if gen != self._sig_library_gen:
+            return   # 期间用户手动设置/刷新过签名库，丢弃这次旧结果
+        if self.canvas.signature_paths:
+            return   # 期间已经被手动 set_signature_path(s) 设过，以手动设置为准
+        self._sig_library_ready = True
+        if migrated:
+            self.settings.set("signature_path", migrated)
+            self.settings.save()
+        self._apply_signature_library(library, persist=False)
+
+    def _apply_signature_library(self, library: list[str], selected: str = "",
+                                 *, persist: bool = True) -> None:
+        """把签名库列表应用到画布/工具栏；persist=True 时同步写回 settings.signature_path。"""
         self.canvas.set_signature_paths(library)
         self._rebuild_signature_toolbar()
-        if library:
-            current = selected if selected in library else library[0]
-            if str(self.settings.get("signature_path") or "") != current:
-                self.settings.set("signature_path", current)
+        if persist:
+            if library:
+                current = selected if selected in library else library[0]
+                if str(self.settings.get("signature_path") or "") != current:
+                    self.settings.set("signature_path", current)
+                    self.settings.save()
+            elif str(self.settings.get("signature_path") or ""):
+                self.settings.set("signature_path", "")
                 self.settings.save()
-        elif str(self.settings.get("signature_path") or ""):
-            self.settings.set("signature_path", "")
-            self.settings.save()
         self._refresh_actions()
+
+    def _refresh_signature_library(self, selected: str = "") -> None:
+        """手动刷新（设置签名/移除后）：同步执行，让还在跑的后台首轮加载结果作废。"""
+        self._sig_library_gen += 1
+        self._sig_library_ready = True
+        library = list_signature_files(paths.signature_dir())
+        self._apply_signature_library(library, selected, persist=True)
 
     def choose_signature(self) -> None:
         """编辑菜单：管理多张签名 PNG（下拉框带缩略图），保存到 signature 目录。"""

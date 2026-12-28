@@ -1733,18 +1733,25 @@ class Canvas(QGraphicsView):
     SIG_MIN_PT = 8.0
 
     def set_signature_paths(self, paths: Iterable[str]) -> None:
-        """设置可用签名图列表（signature 目录里的 PNG）；空/文件不存在/无法解码的忽略。"""
+        """设置可用签名图列表（signature 目录里的 PNG）；空/文件不存在的忽略。
+
+        V7.1：这里只记录路径，不再把每张 PNG 全量解码成 QPixmap 预加载
+        （之前启动时 35 张签名要解码 ~220ms 且常驻内存）；真正要显示时由
+        _signature_pixmap_for 按需解码并缓存，坏图在置入时会提示“无法读取”。
+        可用性由后台线程的 list_signature_files（校验 PNG 签名头/解码/透明通道）保证。
+        """
         cleaned: list[str] = []
         for item in paths or []:
             value = str(item or "")
             if not value or not os.path.isfile(value) or value in cleaned:
                 continue
-            if QPixmap(value).isNull():
-                continue
             cleaned.append(value)
         self.signature_paths = sort_signature_paths(cleaned)
         self.signature_path = self.signature_paths[0] if self.signature_paths else ""
-        self._signature_pixmaps = {path: QPixmap(path) for path in self.signature_paths}
+        # 已解码过的缓存保留，只丢掉已经不在列表里的
+        self._signature_pixmaps = {path: self._signature_pixmaps[path]
+                                   for path in self.signature_paths
+                                   if path in self._signature_pixmaps}
         self.viewport().update()
 
     def set_signature_path(self, path: str) -> None:

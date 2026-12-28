@@ -1,18 +1,19 @@
-"""打包脚本：PyInstaller 目录版 + 单文件版，自动生成图标、配置目录、使用说明。
+"""打包脚本：PyInstaller 目录版（仅目录版发布），自动生成图标、配置目录、使用说明，并打带一级目录的发布 zip。
 
 用法：
-    .venv\\Scripts\\python.exe build.py            # 打包两个版本
-    .venv\\Scripts\\python.exe build.py --onedir   # 只打目录版
+    .venv\\Scripts\\python.exe build.py            # 打包目录版 + 生成 delivery\\PDFModify_V<版本>.zip
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(ROOT, "src")
@@ -36,7 +37,7 @@ README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
 
 运行
 ----
-双击 PDFModify.exe 即可（V7 启动提速：目录版热启动约 0.3 秒出窗口，重装后首次约 0.5~0.9 秒）。所有文件都在这个目录里，删掉目录就是卸载。
+双击 PDFModify.exe 即可（V7 启动提速：目录版热启动约 0.3 秒出窗口，签名图片改为后台懒加载，重装后首次约 0.5~0.9 秒）。所有文件都在这个目录里，删掉目录就是卸载。
   PDFModify.exe      主程序
   _internal\\         程序依赖（目录版才有，别删）
   config\\            配置文件（可以直接用记事本改）
@@ -462,25 +463,47 @@ def dir_size(path: str) -> int:
     return total
 
 
+def app_version() -> str:
+    """从 src/pdfmodify/__init__.py 读 __version__（不 import 项目，避免启动依赖）。"""
+    path = os.path.join(SRC, "pdfmodify", "__init__.py")
+    with open(path, "r", encoding="utf-8") as fh:
+        match = re.search(r'__version__\s*=\s*"([^"]+)"', fh.read())
+    return match.group(1) if match else "0.0.0"
+
+
+def make_release_zip(folder: str, version: str) -> str:
+    """只发目录版 zip：压缩包内必须有一层顶级目录 PDFModify_V<版本号>，文件都在它下面。"""
+    top = f"PDFModify_V{version}"
+    zip_path = os.path.join(DELIVERY, f"{top}.zip")
+    if os.path.exists(zip_path):
+        os.remove(zip_path)
+    base = os.path.abspath(folder)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for dirpath, _dirnames, filenames in os.walk(base):
+            rel_dir = os.path.relpath(dirpath, base)
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = name if rel_dir == "." else os.path.join(rel_dir, name)
+                arc = top + "/" + rel.replace(os.sep, "/")
+                zf.write(full, arc)
+    return zip_path
+
+
 def main() -> None:
-    """默认只打目录版（开发/日常都用它，启动最快）；单文件版用 --single 或 --both 才打。"""
-    both = "--both" in sys.argv
-    only_single = "--single" in sys.argv and not both
-    only_onedir = not both and not only_single
+    """只打目录版（启动最快）；单文件 exe 不再构建、不再发布。"""
+    if "--single" in sys.argv or "--both" in sys.argv:
+        print("单文件 exe 版本已停止构建与发布，只提供目录版。")
+        raise SystemExit(2)
     ensure_icon()
 
     os.makedirs(DELIVERY, exist_ok=True)
-
-    if only_onedir or both:
-        dist = build(onefile=False)
-        target = os.path.join(DELIVERY, "PDFModify")
-        stage_onedir(dist, target)
-        print(f"目录版 -> {target}  ({dir_size(target) / 1048576:.1f} MB)")
-    if only_single or both:
-        dist = build(onefile=True)
-        target = os.path.join(DELIVERY, "PDFModify-单文件")
-        stage_single(dist, target)
-        print(f"单文件版 -> {target}  ({dir_size(target) / 1048576:.1f} MB)")
+    dist = build(onefile=False)
+    target = os.path.join(DELIVERY, "PDFModify")
+    stage_onedir(dist, target)
+    print(f"目录版 -> {target}  ({dir_size(target) / 1048576:.1f} MB)")
+    version = app_version()
+    zip_path = make_release_zip(target, version)
+    print(f"发布 zip -> {zip_path}  ({os.path.getsize(zip_path) / 1048576:.1f} MB，一级目录 PDFModify_V{version}/)")
 
 
 if __name__ == "__main__":
