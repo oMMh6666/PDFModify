@@ -346,6 +346,9 @@ def build(onefile: bool) -> str:
     # V7：PyMuPDF 改成延迟导入（模块里写的是 LazyModule("fitz")，静态分析看不到 import fitz），
     # 显式告诉 PyInstaller 把它打进去，打开 PDF 时才按需加载
     cmd += ["--hidden-import", "fitz", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageQt"]
+    # V7.1：mainwindow 里 dialogs / printpreview 也是动态 importlib 懒加载，静态分析同样看不到，
+    # 不显式声明的话打包版里「设置签名/保存/打印预览」等会因 ModuleNotFoundError 静默打不开
+    cmd += ["--hidden-import", "pdfmodify.dialogs", "--hidden-import", "pdfmodify.printpreview"]
     cmd.append(os.path.join(SRC, "main.py"))
     print(" ".join(cmd))
     started = time.time()

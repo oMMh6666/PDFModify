@@ -270,6 +270,17 @@ def run(report_path: str) -> int:
         check("加密：禁止复制已生效", not can_copy, f"permissions={probe.permissions}")
         probe.close()
 
+        # ---- V7.1：确认懒加载的界面模块已打进 exe（漏打会导致设置签名/打印预览等菜单打不开）----
+        try:
+            from . import dialogs as _dialogs
+            from . import printpreview as _printpreview
+            check("懒加载界面模块已打包（dialogs / printpreview）",
+                  hasattr(_dialogs, "SignatureDialog")
+                  and hasattr(_dialogs, "signature_preview_pixmap")
+                  and hasattr(_printpreview, "PrintPreviewDialog"))
+        except Exception as exc:  # noqa: BLE001
+            check("懒加载界面模块已打包（dialogs / printpreview）", False, repr(exc))
+
         pdfcore.close_quietly(doc)
         lines.append(f"耗时 {time.time() - started:.2f}s")
     except Exception:  # noqa: BLE001
