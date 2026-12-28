@@ -72,11 +72,11 @@ def main() -> int:
     actions = file_menu.actions() if file_menu is not None else []
     active = [a for a in actions if not a.isSeparator()]
     texts = [a.text() for a in active]
-    check("文件菜单保留 打开 / 保存/导出 / 打印 / 关闭当前文档 / 关联 PDF / 退出",
-          len(active) == 6 and texts[0] == "打开" and texts[1] == "保存/导出"
-          and texts[2] == "打印" and texts[3] == "关闭当前文档"
-          and ("关联 PDF 打开" in texts[4] or "PDF 已关联" in texts[4])
-          and texts[5] == "退出",
+    check("文件菜单保留 打开 / 保存/导出 / 另存... / 打印 / 关闭当前文档 / 关联 PDF / 退出",
+          len(active) == 7 and texts[0] == "打开" and texts[1] == "保存/导出"
+          and texts[2] == "另存..." and texts[3] == "打印" and texts[4] == "关闭当前文档"
+          and ("关联 PDF 打开" in texts[5] or "PDF 已关联" in texts[5])
+          and texts[6] == "退出",
           str(texts))
     check("文件菜单不再包含「提取选中页」「拼版」「拆分页面」（按动作对象与文字双重确认）",
           all(a not in actions for a in (win.act_extract, win.act_nup, win.act_split))

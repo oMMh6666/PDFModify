@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QIntValidator, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -17,6 +19,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from . import paths, pdfcore
 from .paths import native_path
+from .settings import (JPG_DPI_CHOICES, JPG_DPI_DEFAULT, JPG_DPI_MAX, JPG_DPI_MIN,
+                       JPG_QUALITY_CHOICES, JPG_QUALITY_DEFAULT)
 from .signature import (delete_signature_file, import_signature_png, list_signature_files,
                         signature_display_name)
 from .templates import (UNNAMED, NupTemplate, PAPER_SIZES, ORDER_LABELS, SplitTemplate,
@@ -1138,3 +1142,198 @@ class SplitDialog(FitDialog):
                 subprocess.Popen(["xdg-open", self._path])  # noqa: S603,S607
         except OSError:
             pass
+
+
+class JpegExportDialog(FitDialog):
+    """另存为 JPG（V6.6）：导出目录（默认桌面）+ DPI + JPEG 质量。
+
+    目录规则：在所选目录下新建 <原文件名>_导出_YYYYMMDDHHmmss 子目录，JPG 全放进去。
+    时间戳在对话框打开时取一次，预览和真正导出用同一个；同一秒重名时自动加 _2、_3。
+    """
+
+    def __init__(self, stem: str, page_numbers, total_pages: int,
+                 first_page_pt: tuple[float, float], default_dir: str,
+                 parent=None, *, dpi: int = JPG_DPI_DEFAULT,
+                 quality: int = JPG_QUALITY_DEFAULT) -> None:
+        super().__init__(parent)
+        self._stem = stem or "PDF"
+        self._numbers = [int(n) for n in page_numbers] or [1]
+        self._total_pages = max(1, int(total_pages))
+        self._pad = max(3, len(str(self._total_pages)))
+        self._first_page_pt = (float(first_page_pt[0]), float(first_page_pt[1]))
+        self.stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        self.setWindowTitle("另存为 JPG")
+        self.setMinimumWidth(600)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        title = QLabel(f"另存为 JPG（{len(self._numbers)} 页）")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        if len(self._numbers) < self._total_pages:
+            scope_note = QLabel(
+                f"已选中 {len(self._numbers)} 页 / 共 {self._total_pages} 页：只导出选中页"
+                "（在画布空白处单击取消选中后再另存，可导出全部页）")
+            scope_note.setObjectName("hint")
+            scope_note.setWordWrap(True)
+            layout.addWidget(scope_note)
+
+        group = QGroupBox("导出设置")
+        form = QFormLayout(group)
+        form.setLabelAlignment(Qt.AlignLeft)
+        form.setSpacing(9)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(8)
+        self.dir_edit = QLineEdit(native_path(default_dir))
+        self.dir_edit.setPlaceholderText("选择导出目录（默认是桌面）")
+        self.dir_edit.textChanged.connect(self._refresh_summary)
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse)
+        dir_row.addWidget(self.dir_edit, 1)
+        dir_row.addWidget(browse)
+        form.addRow("导出目录", dir_row)
+
+        dpi_row = QHBoxLayout()
+        dpi_row.setSpacing(8)
+        self.dpi_combo = QComboBox()
+        self.dpi_combo.setEditable(True)
+        self.dpi_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.dpi_combo.addItems([str(v) for v in JPG_DPI_CHOICES])
+        self.dpi_combo.setEditText(str(int(dpi)))
+        if self.dpi_combo.lineEdit() is not None:
+            self.dpi_combo.lineEdit().setValidator(QIntValidator(JPG_DPI_MIN, JPG_DPI_MAX, self))
+        self.dpi_combo.currentTextChanged.connect(self._refresh_summary)
+        dpi_row.addWidget(self.dpi_combo)
+        dpi_hint = QLabel(f"DPI（{JPG_DPI_MIN}–{JPG_DPI_MAX}，可手动输入；常规 150–300）")
+        dpi_hint.setObjectName("hint")
+        dpi_row.addWidget(dpi_hint, 1)
+        form.addRow("分辨率", dpi_row)
+
+        self.quality_combo = QComboBox()
+        for value, label in JPG_QUALITY_CHOICES:
+            self.quality_combo.addItem(label, value)
+        q_index = self.quality_combo.findData(int(quality))
+        if q_index < 0:
+            q_index = self.quality_combo.findData(JPG_QUALITY_DEFAULT)
+        self.quality_combo.setCurrentIndex(max(0, q_index))
+        self.quality_combo.currentIndexChanged.connect(self._refresh_summary)
+        form.addRow("JPEG 质量", self.quality_combo)
+        layout.addWidget(group)
+
+        self.size_label = QLabel("")
+        self.size_label.setObjectName("hint")
+        self.size_label.setWordWrap(True)
+        layout.addWidget(self.size_label)
+
+        self.warn_label = QLabel("")
+        self.warn_label.setObjectName("warn")
+        self.warn_label.setWordWrap(True)
+        self.warn_label.setVisible(False)
+        layout.addWidget(self.warn_label)
+
+        self.target_label = QLabel("")
+        self.target_label.setObjectName("hint")
+        self.target_label.setWordWrap(True)
+        layout.addWidget(self.target_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("导出")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._refresh_summary()
+
+    # ------------------------------------------------------------------ #
+    def _browse(self) -> None:
+        start = native_path(self.dir_edit.text().strip())
+        if not start or not os.path.isdir(start):
+            start = native_path(os.path.expanduser("~"))
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择导出目录", start, QFileDialog.Option.ShowDirsOnly)
+        if chosen:
+            self.dir_edit.setText(native_path(chosen))
+
+    def base_dir(self) -> str:
+        return native_path(self.dir_edit.text().strip())
+
+    def dpi(self) -> int:
+        return int(self.dpi_combo.currentText().strip())
+
+    def quality(self) -> int:
+        try:
+            return int(self.quality_combo.currentData())
+        except (TypeError, ValueError):
+            return JPG_QUALITY_DEFAULT
+
+    def folder_name(self) -> str:
+        """导出子目录名：<原文件名>_导出_YYYYMMDDHHmmss。"""
+        return f"{self._stem}_导出_{self.stamp}"
+
+    def target_dir(self) -> str:
+        """最终导出目录：所选目录下的 <原文件名>_导出_时间戳（重名时自动加 _2、_3）。"""
+        base = self.base_dir()
+        if not base:
+            return ""
+        return paths.unique_dir_path(base, self.folder_name())
+
+    def _first_jpeg_name(self) -> str:
+        return f"{self._stem}_{self._numbers[0]:0{self._pad}d}.jpg"
+
+    def _refresh_summary(self, *_args) -> None:
+        dpi_text = self.dpi_combo.currentText().strip()
+        dpi = int(dpi_text) if dpi_text.isdigit() else -1
+        w_pt, h_pt = self._first_page_pt
+        warn = ""
+        if not (JPG_DPI_MIN <= dpi <= JPG_DPI_MAX):
+            self.size_label.setText(f"请输入 {JPG_DPI_MIN}–{JPG_DPI_MAX} 之间的整数 DPI")
+        else:
+            zoom = dpi / 72.0
+            # 与 MuPDF 栅格化一致向上取整（595.28pt @300dpi → 2481 像素），数字和实际导出对得上
+            px_w = max(1, int(math.ceil(w_pt * zoom - 1e-6)))
+            px_h = max(1, int(math.ceil(h_pt * zoom - 1e-6)))
+            megapixels = px_w * px_h / 1_000_000.0
+            self.size_label.setText(
+                f"{dpi} DPI：首张页面约 {px_w} × {px_h} 像素（{megapixels:.1f} 百万像素）"
+                f" · 质量 {self.quality()}")
+            if dpi > 600:
+                warn = (f"DPI 超过 600：单页约 {px_w}×{px_h} 像素，JPG 会非常大、导出也更慢；"
+                        "一般 150–300 DPI 就够用。")
+            elif megapixels > 60:
+                warn = (f"注意：单页约 {px_w}×{px_h} 像素（{megapixels:.0f} 百万像素），"
+                        "JPG 会比较大。")
+        self.warn_label.setText(warn)
+        self.warn_label.setVisible(bool(warn))
+
+        target = self.target_dir()
+        if target:
+            count = len(self._numbers)
+            files = (self._first_jpeg_name() if count == 1
+                     else f"{self._first_jpeg_name()} 等 {count} 张")
+            self.target_label.setText(
+                f"将新建目录：{target}\nJPG 文件名：{files}（页码补零 {self._pad} 位）")
+        else:
+            self.target_label.setText("请选择导出目录")
+
+    def accept(self) -> None:  # noqa: D102
+        base = self.base_dir()
+        if not base or not os.path.isdir(base):
+            QMessageBox.warning(self, "导出目录无效", "请选择一个已存在的导出目录（默认是桌面）。")
+            self.dir_edit.setFocus()
+            return
+        dpi_text = self.dpi_combo.currentText().strip()
+        dpi = int(dpi_text) if dpi_text.isdigit() else -1
+        if not (JPG_DPI_MIN <= dpi <= JPG_DPI_MAX):
+            QMessageBox.warning(self, "DPI 无效",
+                                f"请输入 {JPG_DPI_MIN}–{JPG_DPI_MAX} 之间的整数 DPI。")
+            edit = self.dpi_combo.lineEdit()
+            if edit is not None:
+                edit.setFocus()
+                edit.selectAll()
+            return
+        super().accept()

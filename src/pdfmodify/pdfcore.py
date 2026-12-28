@@ -25,17 +25,17 @@ import secrets
 from dataclasses import dataclass, field
 from typing import NamedTuple, Sequence
 
-import fitz  # PyMuPDF
-
 from . import paths
-from .settings import ANNOT_WIDTH_MAX
+from ._lazy import lazy_module
+from .settings import ANNOT_WIDTH_MAX, JPG_DPI_MAX, JPG_DPI_MIN
 from .templates import NupTemplate, SplitTemplate
 
 _LOG = logging.getLogger(__name__)
 
-REDACT_TEXT_REMOVE = fitz.PDF_REDACT_TEXT_REMOVE
-REDACT_IMAGE_PIXELS = fitz.PDF_REDACT_IMAGE_PIXELS
-REDACT_LINE_ART_REMOVE_IF_COVERED = fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED
+# V7 启动提速：PyMuPDF 改成延迟导入（第一次真正用到时 ~300ms，换启动时立刻出窗口）
+fitz = lazy_module("fitz")
+
+# 涂黑擦除策略（原来的模块级常量改为用的时候再取 fitz 的枚举，避免 import 本模块就加载 fitz）
 
 # 小于这个尺寸（pt）的框选视为误触（1pt 宽的框会真画出一条黑线）
 MIN_REDACT_PT = 2.0
@@ -353,6 +353,96 @@ def save_new_document(doc: fitz.Document, out_path: str,
 
 
 # --------------------------------------------------------------------------- #
+# 另存为 JPG（V6.6）：按 DPI 把每页栅格化成 JPEG
+# --------------------------------------------------------------------------- #
+# 单页像素上限：约 4 亿像素（RGB 缓冲 ~1.2GB）。1200 DPI 的 A4 是 1.39 亿像素，正常放行；
+# 再大（比如 1200 DPI 的 A0）会先把内存吃光，直接按「请降低 DPI」报错跳过。
+JPEG_MAX_PIXELS = 400_000_000
+
+
+def jpeg_page_size(doc: fitz.Document, page_no: int, dpi: int,
+                   rotate: int = 0) -> tuple[int, int]:
+    """按 DPI 渲染后这一页 JPG 的像素尺寸（含用户追加旋转）。只算尺寸，不真正渲染。"""
+    if not doc_is_open(doc):
+        raise PdfError("文档已关闭")
+    if not (0 <= page_no < doc.page_count):
+        raise PdfError(f"页号越界（{page_no}）")
+    page = doc[page_no]
+    zoom = max(1, int(dpi)) / 72.0
+    # 实测 MuPDF 栅格化尺寸是向上取整（A4 595.28pt @300dpi → 2481 而不是 2480），这里保持一致
+    width = max(1, int(math.ceil(page.rect.width * zoom - 1e-6)))
+    height = max(1, int(math.ceil(page.rect.height * zoom - 1e-6)))
+    if int(rotate) % 180 == 90:
+        return height, width
+    return width, height
+
+
+def export_page_jpeg(doc: fitz.Document, page_no: int, out_path: str, *,
+                     dpi: int = 300, quality: int = 90, rotate: int = 0) -> tuple[int, int]:
+    """把一页按 DPI 渲染成白底 RGB 的 JPEG 文件，返回输出像素 (宽, 高)。
+
+    像素尺寸 = 页面尺寸(pt) / 72 × DPI（和 Adobe「导出为 JPEG」同一个算法；
+    DPI 翻倍，像素数就是 4 倍，文件体积也大致 4 倍）。
+    编码走 Pillow：4:2:0 色度降采样（subsampling=2）+ optimize，质量由 quality 控制，
+    避免质量 100 时体积爆炸；JPEG 头里写入 dpi，看图软件显示的分辨率与所选 DPI 一致。
+    rotate 是用户追加旋转（PageRef.rotate，顺时针为正），90°/270° 输出时把位图转向。
+    """
+    from PIL import Image  # Pillow 已是项目依赖（requirements.txt / build.py）
+
+    if not doc_is_open(doc):
+        raise PdfError("文档已关闭")
+    if not (0 <= page_no < doc.page_count):
+        raise PdfError(f"页号越界（{page_no}）")
+    dpi = max(JPG_DPI_MIN, min(JPG_DPI_MAX, int(dpi)))
+    quality = max(1, min(100, int(quality)))
+    try:
+        page = doc[page_no]
+        zoom = dpi / 72.0
+        est_w = page.rect.width * zoom
+        est_h = page.rect.height * zoom
+        if est_w * est_h > JPEG_MAX_PIXELS:
+            raise PdfError(f"页面像素过大（约 {int(est_w)}×{int(est_h)}），请降低 DPI 再导出")
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    except PdfError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"第 {page_no + 1} 页渲染失败：{exc}") from exc
+
+    pix_w, pix_h, pix_n = pix.width, pix.height, pix.n
+    raw = None
+    try:
+        # samples_mv 是零拷贝内存视图（老版 PyMuPDF 没有就退回 bytes 拷贝）
+        raw = getattr(pix, "samples_mv", None)
+        if raw is None:
+            raw = pix.samples
+        if pix_n == 1:
+            image = Image.frombytes("L", (pix_w, pix_h), raw)
+        elif pix_n >= 4:
+            image = Image.frombytes("RGBA", (pix_w, pix_h), raw).convert("RGB")
+        else:
+            image = Image.frombytes("RGB", (pix_w, pix_h), raw)
+    finally:
+        # 及时释放位图缓冲（1200 DPI 单页可达几百 MB），别让它和编码缓冲同时占内存
+        pix = None
+        raw = None
+
+    rot = int(rotate) % 360
+    if rot:
+        # 画布旋转是顺时针为正；Pillow 的 transpose 常量按逆时针命名（ROTATE_270 = 顺时针 90°）
+        method = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+                  270: Image.Transpose.ROTATE_90}.get((rot // 90) * 90)
+        if method is not None:
+            image = image.transpose(method)
+
+    try:
+        image.save(out_path, "JPEG", quality=quality, subsampling=2, optimize=True,
+                   dpi=(dpi, dpi))
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"写入 JPG 失败：{out_path}\n{exc}") from exc
+    return image.size
+
+
+# --------------------------------------------------------------------------- #
 # 真涂黑
 # --------------------------------------------------------------------------- #
 def _normalized(rect: "fitz.Rect") -> fitz.Rect:
@@ -467,9 +557,9 @@ def redact_region(doc: fitz.Document, page_no: int, rect: "fitz.Rect", *,
         try:
             page.add_redact_annot(target)
             page.apply_redactions(
-                images=REDACT_IMAGE_PIXELS,
-                graphics=REDACT_LINE_ART_REMOVE_IF_COVERED,
-                text=REDACT_TEXT_REMOVE,
+                images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
             )
         except Exception as exc:  # noqa: BLE001
             outcome.reason = f"擦除失败：{exc}"

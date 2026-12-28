@@ -12,7 +12,9 @@ from __future__ import annotations
 import logging
 from collections import OrderedDict
 
-import fitz
+from ._lazy import lazy_module
+
+fitz = lazy_module("fitz")  # V7：延迟导入，启动时不加载 PyMuPDF
 from PySide6.QtGui import QImage, QPixmap
 
 from . import pdfcore

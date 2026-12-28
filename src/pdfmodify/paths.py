@@ -64,6 +64,20 @@ def native_path(path: str) -> str:
     return os.path.normpath(text)
 
 
+def unique_dir_path(parent: str, name: str) -> str:
+    """parent 下不重名的子目录路径（只算路径、不创建）：name 已存在时依次试 name_2、name_3…
+
+    另存为 JPG 时导出目录名带秒级时间戳，正常不会重名；同一秒内连续导出两次时靠这个兜底，
+    避免覆盖上一次的 JPG。
+    """
+    candidate = os.path.join(parent, name)
+    seq = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(parent, f"{name}_{seq}")
+        seq += 1
+    return candidate
+
+
 def cache_dir() -> str:
     """临时快照目录（标密撤销用），退出时清空。"""
     path = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "PDFModify_tmp")

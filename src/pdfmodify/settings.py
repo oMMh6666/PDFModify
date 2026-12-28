@@ -23,6 +23,17 @@ ANNOT_DEFAULT_WIDTH = 3.0
 ANNOT_WIDTH_MIN = 0.5
 ANNOT_WIDTH_MAX = 100.0
 
+# 另存为 JPG（V6.6）：DPI 档位与 JPEG 质量档位（都存进 settings.json 记住上次选择）
+JPG_DPI_CHOICES: tuple[int, ...] = (72, 96, 150, 300, 600, 1200)
+JPG_DPI_DEFAULT = 300
+JPG_DPI_MIN = 36
+JPG_DPI_MAX = 1200
+# (质量值, 下拉显示文案)。默认 90：比质量 100 体积小一个量级，肉眼基本看不出差别
+JPG_QUALITY_CHOICES: tuple[tuple[int, str], ...] = (
+    (100, "100 最高"), (90, "90 标准"), (75, "75 小体积"),
+)
+JPG_QUALITY_DEFAULT = 90
+
 DEFAULTS: dict[str, Any] = {
     # 深浅色不在这里：自动跟随系统（见 theme.system_theme），没有选项可配
     # 普通滚轮是否缩放（默认只滚屏，缩放用 Ctrl+滚轮 / 工具栏）
@@ -53,6 +64,9 @@ DEFAULTS: dict[str, Any] = {
     "print_margin_mm": 10.0,
     "print_scale": "fit",
     "print_copies": 1,
+    # 另存为 JPG（V6.6）：上次选择的 DPI 与 JPEG 质量
+    "jpg_export_dpi": JPG_DPI_DEFAULT,
+    "jpg_export_quality": JPG_QUALITY_DEFAULT,
 }
 
 

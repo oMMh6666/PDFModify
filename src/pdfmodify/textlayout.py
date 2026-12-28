@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import fitz
+from ._lazy import lazy_module
+
+fitz = lazy_module("fitz")  # V7：延迟导入，启动时不加载 PyMuPDF
 from PySide6.QtCore import QPointF, QRectF
 
 from .search import visual_rect_to_display

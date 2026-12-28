@@ -8,28 +8,54 @@ import string
 import traceback
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import (QEvent, QPoint, QRect, QRectF, QSize, QStandardPaths, Qt, QTimer)
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
-from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSlider, QToolBar,
-                               QToolButton, QVBoxLayout, QWidget, QWidgetAction)
+                               QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
+                               QSlider, QToolBar, QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
 from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
 from .canvas import Canvas
-from .dialogs import (NupDialog, PasswordDialog, SaveDialog, SignatureDialog, SplitDialog,
-                      signature_preview_pixmap)
 from .icons import app_icon, make_icon
 from .model import Model
 from .paths import native_path
-from .printpreview import PrintError, PrintPreviewDialog, print_refs
 from .search import SearchEngine
 from .settings import (ANNOT_COLORS, ANNOT_DEFAULT_COLOR, ANNOT_DEFAULT_SHAPE,
-                       ANNOT_DEFAULT_WIDTH, ANNOT_SHAPES, ANNOT_WIDTH_MAX, ANNOT_WIDTH_MIN, Settings)
+                       ANNOT_DEFAULT_WIDTH, ANNOT_SHAPES, ANNOT_WIDTH_MAX, ANNOT_WIDTH_MIN,
+                       JPG_DPI_DEFAULT, JPG_DPI_MAX, JPG_DPI_MIN, JPG_QUALITY_CHOICES,
+                       JPG_QUALITY_DEFAULT, Settings)
 from .signature import (import_signature_png, list_signature_files, signature_display_name,
                         sort_signature_paths, validate_signature_png)
 from .theme import apply_palette, system_theme
+
+# V7 启动提速：对话框（dialogs）和打印预览（printpreview，含 QtPrintSupport）
+# 只有点菜单/工具栏时才用到，启动时不导入。仍通过模块属性懒加载，
+# 所以 `from pdfmodify.mainwindow import SaveDialog` 以及测试里
+# `mainwindow.SaveDialog = ...` 的替换写法都照常有效。
+_LAZY_ATTRS: dict[str, str] = {
+    "JpegExportDialog": "dialogs", "NupDialog": "dialogs", "PasswordDialog": "dialogs",
+    "SaveDialog": "dialogs", "SignatureDialog": "dialogs", "SplitDialog": "dialogs",
+    "signature_preview_pixmap": "dialogs",
+    "PrintError": "printpreview", "PrintPreviewDialog": "printpreview", "print_refs": "printpreview",
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_ATTRS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(f".{module_name}", __package__), name)
+    globals()[name] = value   # 缓存成普通模块属性（之后测试替换 / 再次访问都直接命中）
+    return value
+
+
+def _lazy_attr(name: str):
+    """取懒加载的对话框/打印类：已加载（或被测试替换）就直接用，否则按需导入。"""
+    value = globals().get(name)
+    return value if value is not None else __getattr__(name)
 
 
 def _rects_close(a: QRectF, b: QRectF, tol: float = 1.0) -> bool:
@@ -83,6 +109,21 @@ class MainWindow(QMainWindow):
         if not (ANNOT_WIDTH_MIN <= saved_width <= ANNOT_WIDTH_MAX):
             saved_width = ANNOT_DEFAULT_WIDTH
         self._annot_width = saved_width
+        # 另存为 JPG（V6.6）上次选项：DPI 与 JPEG 质量，非法值回退默认
+        try:
+            saved_jpg_dpi = int(settings.get("jpg_export_dpi"))
+        except (TypeError, ValueError):
+            saved_jpg_dpi = JPG_DPI_DEFAULT
+        if not (JPG_DPI_MIN <= saved_jpg_dpi <= JPG_DPI_MAX):
+            saved_jpg_dpi = JPG_DPI_DEFAULT
+        self._jpg_dpi = saved_jpg_dpi
+        try:
+            saved_jpg_quality = int(settings.get("jpg_export_quality"))
+        except (TypeError, ValueError):
+            saved_jpg_quality = JPG_QUALITY_DEFAULT
+        if saved_jpg_quality not in {value for value, _label in JPG_QUALITY_CHOICES}:
+            saved_jpg_quality = JPG_QUALITY_DEFAULT
+        self._jpg_quality = saved_jpg_quality
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
@@ -678,6 +719,10 @@ class MainWindow(QMainWindow):
         self.act_save.setShortcut(QKeySequence.Save)
         self.act_save.triggered.connect(self.save_as)
 
+        # V6.6：另存为 JPG —— 只在「文件」菜单（保存和打印之间），不占工具栏
+        self.act_export_jpg = QAction("另存...", self)
+        self.act_export_jpg.triggered.connect(self.export_jpg_as)
+
         self.act_close_doc = QAction("关闭当前文档", self)
         self.act_close_doc.setShortcut(QKeySequence("Ctrl+W"))
         self.act_close_doc.setToolTip("关闭当前文档（Ctrl+W）——回到空白状态，程序不退出")
@@ -822,6 +867,7 @@ class MainWindow(QMainWindow):
         tips = {
             self.act_open: "打开 PDF（Ctrl+O）——替换当前文档；要多个文件拼在一起请拖入",
             self.act_save: "保存/导出为新的 PDF（Ctrl+S）——可加打开密钥与编辑密钥",
+            self.act_export_jpg: "另存为 JPG：把页面按 DPI 导出成 JPG 图片（有选中页只导出选中页，否则导出全部页）",
             self.act_close_doc: "关闭当前文档（Ctrl+W），回到空白状态",
             self.act_print: "打印（Ctrl+P）：打开打印预览，确认范围/纸张/方向/边距后再打印",
             self.act_rot_left: "左转 90°（Ctrl+Shift+R）",
@@ -959,7 +1005,7 @@ class MainWindow(QMainWindow):
             combo.setMinimumWidth(276)
             combo.setMaxVisibleItems(10)
             for path in paths_list:
-                combo.addItem(QIcon(signature_preview_pixmap(path, 112, 40)),
+                combo.addItem(QIcon(_lazy_attr("signature_preview_pixmap")(path, 112, 40)),
                               signature_display_name(path), path)
             combo.activated.connect(self._on_toolbar_signature_combo_activated)
             lay.addWidget(combo)
@@ -1071,6 +1117,7 @@ class MainWindow(QMainWindow):
         file_menu = menubar.addMenu("文件")
         file_menu.addAction(self.act_open)
         file_menu.addAction(self.act_save)
+        file_menu.addAction(self.act_export_jpg)
         file_menu.addAction(self.act_print)
         file_menu.addSeparator()
         file_menu.addAction(self.act_close_doc)
@@ -1132,6 +1179,7 @@ class MainWindow(QMainWindow):
         crop = mode == "crop"
         has_form = has_pages and self.model.has_fillable_fields()
         self.act_save.setEnabled(has_pages)
+        self.act_export_jpg.setEnabled(has_pages)
         self.act_print.setEnabled(has_pages)
         self.act_close_doc.setEnabled(has_pages)
         self.act_rot_left.setEnabled(has_sel and not form and not crop)
@@ -1613,9 +1661,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "导入时有问题", "\n".join(errors[:10]))
 
     def _ask_password(self, filename: str) -> str | None:
+        password_dialog = _lazy_attr("PasswordDialog")
         while True:
-            dialog = PasswordDialog(filename, self)
-            if dialog.exec() != PasswordDialog.Accepted:
+            dialog = password_dialog(filename, self)
+            if dialog.exec() != password_dialog.Accepted:
                 return None
             password = dialog.password()
             if password:
@@ -1838,7 +1887,7 @@ class MainWindow(QMainWindow):
             self._flash("还有未应用的签名：请先点签名条上的「应用签名」写入 PDF")
             QMessageBox.information(
                 self, "还有未应用的签名",
-                "当前有还没应用的签名。\n请先点签名条上的「应用签名」写入 PDF，再继续保存 / 打印 / 提取 / 拼版 / 拆分。")
+                "当前有还没应用的签名。\n请先点签名条上的「应用签名」写入 PDF，再继续保存 / 打印 / 另存为 JPG / 提取 / 拼版 / 拆分。")
             return False
         if self.canvas.annotation_count() == 0:
             return True
@@ -1892,7 +1941,7 @@ class MainWindow(QMainWindow):
 
     def choose_signature(self) -> None:
         """编辑菜单：管理多张签名 PNG（下拉框带缩略图），保存到 signature 目录。"""
-        dialog = SignatureDialog(self, paths.signature_dir())
+        dialog = _lazy_attr("SignatureDialog")(self, paths.signature_dir())
         dialog.exec()
         self._refresh_signature_library(dialog.current_path())
         count = len(self.canvas.signature_paths)
@@ -2026,8 +2075,9 @@ class MainWindow(QMainWindow):
             return
         self._templates = templates.load_templates()
         selected = len(self.canvas.selection)
-        dialog = NupDialog(self._templates, selected, len(self.model.pages), self)
-        if dialog.exec() != NupDialog.Accepted:
+        nup_dialog = _lazy_attr("NupDialog")
+        dialog = nup_dialog(self._templates, selected, len(self.model.pages), self)
+        if dialog.exec() != nup_dialog.Accepted:
             return
         tpl = dialog.template()
         self._templates = templates.load_templates()   # 对话框里可能刚存过模板
@@ -2096,8 +2146,9 @@ class MainWindow(QMainWindow):
         selected_refs = self.canvas.selected_refs()
         sizes_selected = [self.model.display_size(r) for r in selected_refs]
         sizes_all = [self.model.display_size(r) for r in self.model.pages]
-        dialog = SplitDialog(split_tpls, sizes_selected, sizes_all, self)
-        if dialog.exec() != SplitDialog.Accepted:
+        split_dialog = _lazy_attr("SplitDialog")
+        dialog = split_dialog(split_tpls, sizes_selected, sizes_all, self)
+        if dialog.exec() != split_dialog.Accepted:
             return
         tpl = dialog.template()
         refs = selected_refs if dialog.use_selected() else list(self.model.pages)
@@ -2198,20 +2249,20 @@ class MainWindow(QMainWindow):
             return
         if not self._commit_pending_annotations():
             return
-        dialog = PrintPreviewDialog(self.model, list(self.model.pages),
-                                    self.canvas.selected_refs(), self.settings, self)
+        dialog = _lazy_attr("PrintPreviewDialog")(self.model, list(self.model.pages),
+                                                  self.canvas.selected_refs(), self.settings, self)
         if dialog.exec() != QDialog.Accepted:
             return
         self._flash(f"已发送到打印机：{dialog.total_printed} 页")
 
-    def _print_refs(self, printer: QPrinter, refs: list) -> tuple[int, int]:
+    def _print_refs(self, printer, refs: list) -> tuple[int, int]:
         """把给定页引用绘制到 printer 上（沿用 printer 当前设置），返回 (总页数, 失败页数)。
 
         保留给自检 / 直接传入 QPrinter 的场景；主流程走 PrintPreviewDialog。
         """
         try:
-            return print_refs(printer, self.model, refs)
-        except PrintError:
+            return _lazy_attr("print_refs")(printer, self.model, refs)
+        except _lazy_attr("PrintError"):
             QMessageBox.warning(self, "打印", "无法启动打印机")
             return 0, len(refs)
 
@@ -2250,6 +2301,113 @@ class MainWindow(QMainWindow):
         if problems:
             QMessageBox.warning(self, "提取时有问题", "\n".join(problems[:6]))
 
+    @staticmethod
+    def _desktop_dir() -> str:
+        """默认起始目录：当前用户桌面；取不到时退回用户主目录。"""
+        try:
+            desktop = QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.DesktopLocation)
+            if desktop and os.path.isdir(desktop):
+                return native_path(desktop)
+        except Exception:  # noqa: BLE001
+            pass
+        return native_path(os.path.expanduser("~"))
+
+    def export_jpg_as(self) -> None:
+        """文件 → 另存...（V6.6）：把页面按所选 DPI 导出成 JPG 图片。
+
+        - 有选中页只导出选中页，没选中导出全部页；
+        - 在所选目录（默认桌面）下新建 <原文件名>_导出_YYYYMMDDHHmmss 子目录，JPG 全放进去；
+        - 文件名 <原文件名>_001.jpg，页码补零位数按当前文档总页数（至少 3 位）。
+        """
+        if not self.model.pages:
+            return
+        if self.canvas.mode == "form":
+            self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再另存")
+            return
+        selected = self.canvas.selected_refs()
+        refs = selected or list(self.model.pages)
+        if not self._commit_pending_annotations():
+            return
+        infos = list(self.model.docs.values())
+        stem = os.path.splitext(infos[0].name)[0] if infos else "PDF"
+        total_pages = len(self.model.pages)
+        # 导出的页在当前文档里的页码（1 起）：导出选中页时保留原页码，方便对回原文件
+        numbers = [self.model.index_of(ref.uid) + 1 for ref in refs]
+        first_pt = self.model.display_size(refs[0])
+        dialog = _lazy_attr("JpegExportDialog")(stem, numbers, total_pages, first_pt, self._desktop_dir(),
+                                                self, dpi=self._jpg_dpi, quality=self._jpg_quality)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        base_dir = dialog.base_dir()
+        dpi = dialog.dpi()
+        quality = dialog.quality()
+        # 记住上次的 DPI 与质量；导出目录按约定每次默认桌面，不记
+        self._jpg_dpi = dpi
+        self._jpg_quality = quality
+        self.settings.set("jpg_export_dpi", dpi)
+        self.settings.set("jpg_export_quality", quality)
+        self.settings.save()
+        # 目录名用对话框打开时取的时间戳（与预览一致）；重名自动加 _2、_3
+        out_dir = dialog.target_dir()
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法创建导出目录", f"{out_dir}\n{exc}")
+            return
+        pad = max(3, len(str(total_pages)))
+        total = len(refs)
+        progress = QProgressDialog("正在导出 JPG…", "取消", 0, total, self)
+        progress.setWindowTitle("另存为 JPG")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        QApplication.processEvents()
+        written = 0
+        problems: list[str] = []
+        cancelled = False
+        for index, ref in enumerate(refs):
+            if progress.wasCanceled():
+                cancelled = True
+                break
+            number = numbers[index]
+            out_path = os.path.join(out_dir, f"{stem}_{number:0{pad}d}.jpg")
+            progress.setLabelText(
+                f"正在导出 JPG…（{index + 1}/{total}）{os.path.basename(out_path)}")
+            QApplication.processEvents()
+            try:
+                doc = self.model.doc_of(ref)
+                if doc is None:
+                    raise pdfcore.PdfError("来源文档已关闭")
+                pdfcore.export_page_jpeg(doc, ref.page_no, out_path,
+                                         dpi=dpi, quality=quality, rotate=ref.rotate)
+                written += 1
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"第 {number} 页：{exc}")
+            progress.setValue(index + 1)
+        progress.close()
+        progress.deleteLater()
+
+        if cancelled and written == 0:
+            try:
+                os.rmdir(out_dir)   # 一张都没写出来：别留一个空目录
+            except OSError:
+                pass
+        if written == 0:
+            if cancelled:
+                self._flash("已取消另存为 JPG")
+            else:
+                QMessageBox.warning(self, "导出失败",
+                                    "\n".join(problems[:8]) or "没有导出任何页面")
+            return
+        folder_name = os.path.basename(out_dir)
+        if cancelled:
+            self._flash(f"已取消：已导出 {written}/{total} 页 JPG → {folder_name}")
+        else:
+            self._flash(f"已导出 {written} 页 JPG → {folder_name}（{dpi} DPI · 质量 {quality}）")
+        if problems:
+            QMessageBox.warning(self, "导出时有问题", "\n".join(problems[:8]))
+
     def save_as(self) -> None:
         if not self.model.pages:
             return
@@ -2274,13 +2432,14 @@ class MainWindow(QMainWindow):
             default = os.path.join(folder, f"{name}_修改_{stamp}.pdf")
         signed = bool(self._signed_docs)
         owner_default = self._ensure_signature_edit_password() if signed else ""
+        save_dialog = _lazy_attr("SaveDialog")
         if signed:
-            dialog = SaveDialog(native_path(default), len(self.model.pages), self,
-                                owner_default=owner_default, signed=True)
+            dialog = save_dialog(native_path(default), len(self.model.pages), self,
+                                 owner_default=owner_default, signed=True)
         else:
             # 保持普通保存的构造参数不变（兼容只接受三个参数的旧调用/自检替身）
-            dialog = SaveDialog(native_path(default), len(self.model.pages), self)
-        if dialog.exec() != SaveDialog.Accepted:
+            dialog = save_dialog(native_path(default), len(self.model.pages), self)
+        if dialog.exec() != save_dialog.Accepted:
             return
         request = dialog.request()
         if signed:

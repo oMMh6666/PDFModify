@@ -19,7 +19,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterable, Iterator
 
-import fitz
+from ._lazy import lazy_module
+
+fitz = lazy_module("fitz")  # V7：延迟导入，启动时不加载 PyMuPDF
 from PySide6.QtCore import QObject, Signal
 
 from . import paths, pdfcore

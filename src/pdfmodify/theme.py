@@ -89,7 +89,10 @@ def stylesheet(theme: str) -> str:
     QWidget {{
         background: {c['panel']};
         color: {c['text']};
-        font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+        /* V7 启动提速：这里只能写单个字体族。写多个回退族（"Microsoft YaHei UI", "Segoe UI", sans-serif）
+           会让 Qt 在第一次 polish 时枚举全部字体回退方案，白卡约 550ms 才出窗口；
+           单个字体族走快速路径（缺字时 Qt 仍会自动找系统后备字体）。 */
+        font-family: "Microsoft YaHei UI";
         font-size: 9.5pt;
     }}
     QMainWindow, QDialog {{ background: {c['panel']}; }}
@@ -151,6 +154,7 @@ def stylesheet(theme: str) -> str:
     }}
     QLabel {{ background: transparent; }}
     QLabel#hint {{ color: {c['text_dim']}; }}
+    QLabel#warn {{ color: {c['warn']}; }}
     QLabel#title {{ font-size: 13pt; font-weight: 600; }}
     /* 注意：QSpinBox/QDoubleSpinBox 故意不放进这里。
        一给它们加 border/padding，上下箭头子控件就没尺寸了，数字会被挤成 "?"；

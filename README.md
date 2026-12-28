@@ -145,12 +145,24 @@ PySide6 + PyMuPDF · 免安装绿色版 · 全程本地处理，文件不外传
 | 窗口记忆 | 窗口位置/大小写在 `config\settings.json`，下次原位打开；无记录或屏幕变了则居中。若上次保存的大小超过当前屏幕可用区（例如系统缩放从 100% 调到 150%），启动时会自动缩回可用区，不会压到任务栏下面 |
 | 屏幕缩放 / 高 DPI | 跟随 Windows 显示缩放（实测 100% / 125% / 150% / 175% / 200%）：界面、图标、页面按比例放大不变形；窗口启动、恢复位置、拖到另一块不同缩放的屏幕后，自动收进当前屏幕可用区。逻辑宽度变窄时，工具栏自动把带文字的按钮收成纯图标（悬停仍显示名称和快捷键），所有按钮直接可见，不会被挤进末尾的 `»` 溢出菜单；拼版 / 拆分对话框高度不够时内容区可上下滚动，「开始拼版 / 开始拆分」「取消」按钮始终可见 |
 
+## V7 启动提速
+
+V7 以 V6 为基础，功能不变，只做“点图标 → 界面出来”的提速：目录版从约 1.5 秒降到约 0.3 秒（重装后首次约 0.5~0.9 秒）。主要改动：
+
+- **去掉样式表里的多字体族回退**：`QWidget { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }` 会让 Qt 在第一次 polish 时枚举全部字体回退方案，白卡约 550ms 才出窗口；改成单字体族后走快速路径（缺字时 Qt 仍会自动找系统后备字体）。
+- **PyMuPDF 延迟导入**：`fitz` 只在打开/渲染/导出 PDF 时才加载（`src/pdfmodify/_lazy.py` 的 `LazyModule` 代理），启动空窗口不加载它。
+- **对话框、打印预览延迟导入**：`dialogs`（保存/拼版/拆分/密码/签名/JPG 导出）和 `printpreview`（含 `QtPrintSupport`）只有点菜单/工具栏时才导入；`mainwindow` 用模块级 `__getattr__` 懒加载，`from pdfmodify.mainwindow import SaveDialog` 等旧写法与测试替身仍然有效。
+- **应用图标缓存**：`app_icon()` 只读一次多尺寸 PNG，`main` 与主窗口共用。
+- **启动计时开关**：设置环境变量 `PDFMODIFY_PROFILE=1` 后，各阶段（含 PyInstaller 引导、import、QApplication、MainWindow、show、首帧）耗时按“进程创建至今毫秒数”写到 `%TEMP%\pdfmodify_startup.log`，平时零开销。
+
+> 追求启动速度请用目录版 `PDFModify.exe`（`delivery\PDFModify\`）；单文件版每次启动都要自解压到 `%TEMP%`，天然慢 2~4 秒。
+
 ## 下载与运行
 
 Windows 10 / 11，免安装：
 
-1. 到 [Releases](../../releases) 下载最新的 `PDFModify-6.5.0-win64.zip`（单文件版约 60MB）；
-2. 解压到任意目录，双击 `PDFModify.exe`（单文件版首次启动会自解压到 `%TEMP%`，约 2~4 秒，之后快很多）；
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify-7.0.0-win64.zip`（目录版约 112MB 解压后；单文件版约 60MB）；
+2. 解压到任意目录，双击 `PDFModify.exe`（目录版直接启动；单文件版首次启动会自解压到 `%TEMP%`，约 2~4 秒，之后快很多）；
 3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
 
 也可以自行打包（见下方「从源码构建」）；`build.py` 默认出目录版（启动更快），`build.py --single` 出单文件 exe。

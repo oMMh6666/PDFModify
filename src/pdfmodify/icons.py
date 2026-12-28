@@ -374,12 +374,20 @@ def _paint_app_icon(painter: QPainter, size: int) -> None:
 _APP_ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
+_APP_ICON_CACHE: QIcon | None = None
+
+
 def app_icon() -> QIcon:
     """窗口/任务栏图标：锚点图导出的红底 + 白 P + 金 D/F。
 
     优先用 assets\\app_icon_<size>.png（打包时已按尺寸单独出图、小尺寸做过内收和
     锐化），直接贴进去，不让 Qt 再插值一次；找不到资源才退回矢量画法。
+    V7：结果缓存复用——main 里设置应用图标和主窗口 setWindowIcon 会各要一次，
+    之前每次都重新读 10 张 PNG（约 11ms×2），现在只读一次。
     """
+    global _APP_ICON_CACHE
+    if _APP_ICON_CACHE is not None:
+        return _APP_ICON_CACHE
     icon = QIcon()
     loaded = 0
     for size in _APP_ICON_SIZES:
@@ -394,6 +402,7 @@ def app_icon() -> QIcon:
         icon.addPixmap(pm)
         loaded += 1
     if loaded:
+        _APP_ICON_CACHE = icon
         return icon
 
     size = 256
@@ -404,4 +413,6 @@ def app_icon() -> QIcon:
     painter.setRenderHint(QPainter.TextAntialiasing, True)
     _paint_app_icon(painter, size)
     painter.end()
-    return QIcon(pm)
+    icon = QIcon(pm)
+    _APP_ICON_CACHE = icon
+    return icon
