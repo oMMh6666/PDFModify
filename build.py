@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -474,21 +475,46 @@ def app_version() -> str:
     return match.group(1) if match else "0.0.0"
 
 
+def _default_settings_bytes() -> bytes:
+    """发布 zip 内的 config/settings.json 重置为默认值，避免带出本机目录/签名路径等个人配置。"""
+    if SRC not in sys.path:
+        sys.path.insert(0, SRC)
+    from pdfmodify.settings import DEFAULTS
+    return json.dumps(dict(DEFAULTS), ensure_ascii=False, indent=2).encode("utf-8")
+
+
 def make_release_zip(folder: str, version: str) -> str:
-    """只发目录版 zip：压缩包内必须有一层顶级目录 PDFModify_V<版本号>，文件都在它下面。"""
+    """只发目录版 zip：压缩包内必须有一层顶级目录 PDFModify_V<版本号>，文件都在它下面。
+
+    注意：zip 是给别人/发布用的，signature/ 里的个人签名图片一律不打进包（只保留空目录），
+    config/settings.json 也重置为默认值；delivery/PDFModify 本地目录里的签名和配置不受影响。
+    """
     top = f"PDFModify_V{version}"
     zip_path = os.path.join(DELIVERY, f"PDFModify-{version}-win64.zip")
     if os.path.exists(zip_path):
         os.remove(zip_path)
     base = os.path.abspath(folder)
+    clean_settings = _default_settings_bytes()
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for dirpath, _dirnames, filenames in os.walk(base):
+        zf.writestr(top + "/signature/", b"")
+        for dirpath, dirnames, filenames in os.walk(base):
             rel_dir = os.path.relpath(dirpath, base)
+            if rel_dir == "signature" or rel_dir.startswith("signature" + os.sep):
+                dirnames[:] = []
+                continue
             for name in sorted(filenames):
+                if name == "smoke_report.txt":
+                    continue
                 full = os.path.join(dirpath, name)
                 rel = name if rel_dir == "." else os.path.join(rel_dir, name)
-                arc = top + "/" + rel.replace(os.sep, "/")
-                zf.write(full, arc)
+                rel_posix = rel.replace(os.sep, "/")
+                if rel_posix.lower().startswith("signature/"):
+                    continue
+                arc = top + "/" + rel_posix
+                if rel_posix == "config/settings.json":
+                    zf.writestr(arc, clean_settings)
+                else:
+                    zf.write(full, arc)
     return zip_path
 
 
