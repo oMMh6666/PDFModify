@@ -163,11 +163,11 @@ V7 以 V6 为基础，功能不变，只做“点图标 → 界面出来”的�
 
 Windows 10 / 11，免安装：
 
-1. 到 [Releases](../../releases) 下载最新的 `PDFModify_V7.1.0.zip`（目录版，解压后约 119MB，仅提供目录版 zip）；
+1. 到 [Releases](../../releases) 下载最新的 `PDFModify-7.1.0-win64.zip`（目录版，解压后约 119MB，仅提供目录版 zip）；
 2. 解压得到一级目录 `PDFModify_V7.1.0\`，双击其中的 `PDFModify.exe` 直接启动；
 3. 配置文件在同目录的 `config\`，删掉整个目录即卸载。
 
-也可以自行打包（见下方「从源码构建」）；`build.py` 只打目录版并生成一级目录为 `PDFModify_V版本号\` 的发布 zip（不再提供单文件 exe）。
+也可以自行打包（见下方「从源码构建」）；`build.py` 只打目录版并生成 `PDFModify-版本号-win64.zip`（压缩包内一级目录为 `PDFModify_V版本号\`，不再提供单文件 exe）。
 
 ## 快捷键
 
@@ -203,7 +203,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe src\main.py
 
 # 打包成目录版：delivery\PDFModify\（PDFModify.exe + _internal\ + config\）
-# 同时生成 delivery\PDFModify_V<版本号>.zip（压缩包内一级目录 PDFModify_V<版本号>\）
+# 同时生成 delivery\PDFModify-<版本号>-win64.zip（压缩包内一级目录 PDFModify_V<版本号>\）
 .\.venv\Scripts\python.exe build.py
 
 # 打包后核心层自检，结果写到 exe 同目录的 smoke_report.txt

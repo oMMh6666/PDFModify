@@ -1,7 +1,7 @@
 """打包脚本：PyInstaller 目录版（仅目录版发布），自动生成图标、配置目录、使用说明，并打带一级目录的发布 zip。
 
 用法：
-    .venv\\Scripts\\python.exe build.py            # 打包目录版 + 生成 delivery\\PDFModify_V<版本>.zip
+    .venv\\Scripts\\python.exe build.py            # 打包目录版 + 生成 delivery\\PDFModify-<版本>-win64.zip
 """
 
 from __future__ import annotations
@@ -474,7 +474,7 @@ def app_version() -> str:
 def make_release_zip(folder: str, version: str) -> str:
     """只发目录版 zip：压缩包内必须有一层顶级目录 PDFModify_V<版本号>，文件都在它下面。"""
     top = f"PDFModify_V{version}"
-    zip_path = os.path.join(DELIVERY, f"{top}.zip")
+    zip_path = os.path.join(DELIVERY, f"PDFModify-{version}-win64.zip")
     if os.path.exists(zip_path):
         os.remove(zip_path)
     base = os.path.abspath(folder)

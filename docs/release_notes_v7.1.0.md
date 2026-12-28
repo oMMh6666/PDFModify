@@ -32,7 +32,7 @@ V7.1.0 带 35 张签名的阶段拆解：`MainWindow 构建完成 235ms → show
 
 ## 发布包格式
 
-- 只发布目录版 zip：`PDFModify_V7.1.0.zip`，压缩包内有一层顶级目录 `PDFModify_V7.1.0/`，`PDFModify.exe`、`_internal/`、`config/`、`signature/`、`使用说明.txt` 都在该目录下。
+- 只发布目录版 zip：`PDFModify-7.1.0-win64.zip`，压缩包内有一层顶级目录 `PDFModify_V7.1.0/`，`PDFModify.exe`、`_internal/`、`config/`、`signature/`（含签名 PNG）、`使用说明.txt` 都在该目录下。
 - 不再构建/发布单文件 exe 版本（`build.py --single/--both` 会直接拒绝，`build.py` 默认打目录版并自动生成上述 zip）。
 
 ## 回归验证
