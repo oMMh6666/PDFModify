@@ -132,7 +132,7 @@ class MainWindow(QMainWindow):
             saved_jpg_quality = JPG_QUALITY_DEFAULT
         self._jpg_quality = saved_jpg_quality
 
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} V{__version__}")
         self.setWindowIcon(app_icon())
         self.setAcceptDrops(True)
 
@@ -1273,7 +1273,7 @@ class MainWindow(QMainWindow):
         pages = len(self.model.pages)
         if not pages:
             self.lbl_stats.setText("未打开文件")
-            self.setWindowTitle(APP_NAME)
+            self.setWindowTitle(f"{APP_NAME} V{__version__}")
         else:
             text = f"{len(self.model.docs)} 个文件 · {pages} 页"
             sel = len(self.canvas.selection)
@@ -1282,7 +1282,7 @@ class MainWindow(QMainWindow):
             self.lbl_stats.setText(text)
             name = self._title_name()
             star = " *" if self.is_dirty() else ""
-            self.setWindowTitle(f"{name}{star} — {APP_NAME}")
+            self.setWindowTitle(f"{name}{star} — {APP_NAME} V{__version__}")
         self.lbl_zoom.setText(f"{self.canvas.zoom_percent()}%")
 
     def _title_name(self) -> str:
