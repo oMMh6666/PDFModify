@@ -326,7 +326,7 @@ class MainWindow(QMainWindow):
         self.btn_apply.clicked.connect(self._apply_marks)
         layout.addWidget(self.btn_apply)
 
-        self.btn_leave_redact = QPushButton("退出标密")
+        self.btn_leave_redact = QPushButton("退出涂黑")
         self.btn_leave_redact.clicked.connect(lambda: self._set_redact_mode(False))
         layout.addWidget(self.btn_leave_redact)
         return bar
