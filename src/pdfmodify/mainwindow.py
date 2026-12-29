@@ -2669,15 +2669,34 @@ class MainWindow(QMainWindow):
 
     def show_about(self) -> None:
         from .templates import templates_path
+        shortcuts = (
+            ("Ctrl+O", "打开"),
+            ("Ctrl+W", "关闭文档"),
+            ("Ctrl+S", "保存"),
+            ("Ctrl+P", "打印预览"),
+            ("Ctrl+滚轮", "缩放"),
+            ("Ctrl+B", "标记密文"),
+            ("Ctrl+T", "填写表单"),
+            ("Ctrl+F", "查找/搜索"),
+            ("Ctrl+R / Shift+R", "旋转"),
+            ("Ctrl+M", "拼版"),
+            ("Ctrl+Shift+M", "拆分页面"),
+            ("Del", "删除页"),
+            ("Ctrl+Z", "撤销"),
+        )
+        rows = "".join(
+            f"<tr><td width='140' style='padding-right:18px;'><b>{key}</b></td>"
+            f"<td>{desc}</td></tr>"
+            for key, desc in shortcuts
+        )
         QMessageBox.about(
             self, f"关于 {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br>"
             "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印（带预览）、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
-            "快捷键：Ctrl+O 打开 · Ctrl+W 关闭文档 · Ctrl+S 保存 · Ctrl+P 打印预览 · Ctrl+滚轮 缩放 · "
-            "Ctrl+B 标记密文 · Ctrl+T 填写表单 · Ctrl+F 查找/搜索 · Ctrl+R/Shift+R 旋转 · Ctrl+M 拼版 · Ctrl+Shift+M 拆分页面 · "
-            "Del 删除页 · Ctrl+Z 撤销")
+            "<b>快捷键</b><br>"
+            f"<table cellspacing='0' cellpadding='3'>{rows}</table>")
 
     def _show_error(self, title: str, exc: Exception) -> None:
         detail = traceback.format_exc(limit=3)

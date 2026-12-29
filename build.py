@@ -401,25 +401,61 @@ def _restore_user_data(snap: str, target: str) -> None:
         shutil.rmtree(snap, ignore_errors=True)
 
 
+def _copy_tree_contents(source: str, dest: str) -> None:
+    os.makedirs(dest, exist_ok=True)
+    for item in os.listdir(source):
+        src = os.path.join(source, item)
+        dst = os.path.join(dest, item)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+
+
 def stage_onedir(distpath: str, target: str) -> None:
+    """先在旁边的临时目录完整生成新目录版，再整体换上去。
+
+    不能先 rmtree 旧目录：用户可能正开着交付版 PDFModify.exe，Windows 会删掉没锁的依赖、
+    复制到被锁的 DLL 时失败，把交付目录拆坏。新目录准备完毕后才改名替换，旧目录只做尽力清理
+    （还被运行中的进程占用时保留，等下一次打包或用户关闭程序后删）。
+    """
     os.makedirs(BUILD, exist_ok=True)
     snap = _snapshot_user_data(target)
+    stage = target + ".staging"
+    time.sleep(0.05)  # 避免同秒两次打包产生同名备份目录
+    if os.path.isdir(stage):
+        shutil.rmtree(stage, ignore_errors=True)
     try:
+        _copy_tree_contents(os.path.join(distpath, "PDFModify"), stage)
+        trim_payload(stage)
+        _write_extras(stage)
+        _restore_user_data(snap, stage)
+        snap = ""
+        backup = ""
         if os.path.isdir(target):
-            shutil.rmtree(target, ignore_errors=True)
-        os.makedirs(target, exist_ok=True)
-        source = os.path.join(distpath, "PDFModify")
-        for item in os.listdir(source):
-            src = os.path.join(source, item)
-            dst = os.path.join(target, item)
-            if os.path.isdir(src):
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                shutil.copy2(src, dst)
-        trim_payload(target)
-        _write_extras(target)
+            backup = f"{target}.old_{int(time.time() * 1000)}"
+            try:
+                os.rename(target, backup)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"{target} 正在被使用，请先关闭 PDFModify 再重新打包（现有交付目录未被改动）。"
+                ) from exc
+        try:
+            os.rename(stage, target)
+        except OSError:
+            if backup and os.path.isdir(backup) and not os.path.isdir(target):
+                try:
+                    os.rename(backup, target)
+                except OSError:
+                    pass
+            raise
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
     finally:
-        _restore_user_data(snap, target)
+        if snap:
+            _restore_user_data(snap, target)
+        if os.path.isdir(stage):
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def stage_single(distpath: str, target: str) -> None:
@@ -521,7 +557,7 @@ def make_release_zip(folder: str, version: str) -> str:
                 dirnames[:] = []
                 continue
             for name in sorted(filenames):
-                if name == "smoke_report.txt":
+                if name == "smoke_report.txt" or name.lower().endswith((".old", ".tmp", ".bak")):
                     continue
                 full = os.path.join(dirpath, name)
                 rel = name if rel_dir == "." else os.path.join(rel_dir, name)
