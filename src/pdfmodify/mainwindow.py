@@ -2693,14 +2693,28 @@ class MainWindow(QMainWindow):
             f"<td>{desc}</td></tr>"
             for key, desc in shortcuts
         )
-        QMessageBox.about(
-            self, f"关于 {APP_NAME}",
+        link_color = "#4A8CF8" if self.theme_name == "dark" else "#2F7BF6"
+        repo_url = "https://github.com/oMMh6666/PDFModify"
+        html = (
             f"<b>{APP_NAME} {__version__}</b><br>"
             "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印（带预览）、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
+            "开源协议：<b>MIT License</b>（详见仓库 LICENSE）<br>"
+            f"GitHub：<a href='{repo_url}' style='color:{link_color};'>{repo_url}</a><br><br>"
             "<b>快捷键</b><br>"
-            f"<table cellspacing='0' cellpadding='3'>{rows}</table>")
+            f"<table cellspacing='0' cellpadding='3'>{rows}</table>"
+        )
+        box = QMessageBox(self)
+        box.setWindowTitle(f"关于 {APP_NAME}")
+        box.setIconPixmap(app_icon().pixmap(56, 56))
+        box.setTextFormat(Qt.RichText)
+        box.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        box.setText(html)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        for label in box.findChildren(QLabel):
+            label.setOpenExternalLinks(True)
+        box.exec()
 
     def _show_error(self, title: str, exc: Exception) -> None:
         detail = traceback.format_exc(limit=3)
