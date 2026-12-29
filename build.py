@@ -506,6 +506,8 @@ def _write_extras(target: str) -> None:
         shutil.copy2(os.path.join(ROOT, "config", "settings.json"),
                      os.path.join(config, "settings.json"))
     os.makedirs(os.path.join(target, "signature"), exist_ok=True)
+    # 程序同目录附带 readme.pdf（本软件 README 的 PDF 版，含截图），方便直接打开测试 PDF 文件关联
+    shutil.copy2(os.path.join(ROOT, "docs", "readme.pdf"), os.path.join(target, "readme.pdf"))
     with open(os.path.join(target, "使用说明.txt"), "w", encoding="utf-8-sig") as handle:
         handle.write(README)
 
