@@ -284,6 +284,8 @@ def main() -> None:
         win.close()
 
     print("\n[5. 裁剪前已放置的待应用签名/标注/涂黑框保持原位，超出裁剪区部分直接裁掉]")
+    print("    （V7.1.3 起工具不穿插：界面已禁止在有待应用签名/标注时进入裁剪；")
+    print("      这里直接走画布底层，验证 _crop_pending_overlays 的兜底几何逻辑仍正确）")
     win2 = MainWindow(Settings(os.path.join(TMP, "settings2.json")))
     win2._ask_on_close = False
     win2.resize(1200, 880)
@@ -312,7 +314,16 @@ def main() -> None:
             QRectF(220, 260, 60, 80),   # 部分超出：裁剪后保留在页面内的 30x40
             QRectF(300, 20, 40, 30),    # 完全在裁剪区外
         ]
-        win2.act_crop.trigger()
+        # 新规则：有未应用签名/标注时界面入口被禁用、强行进裁剪也会被拦
+        canvas2._sync_annotations()
+        check("有待应用签名/标注时「裁剪」置灰",
+              not win2.act_crop.isEnabled(), f"enabled={win2.act_crop.isEnabled()}")
+        win2.act_crop.trigger()      # 置灰的 QAction trigger 无动作，应仍留在浏览模式
+        pump(120)
+        check("有待应用签名/标注时 act_crop.trigger 不会切进裁剪",
+              canvas2.mode == "browse", canvas2.mode)
+        # 直接走画布底层（绕过界面互斥）验证 _crop_pending_overlays 兜底逻辑
+        canvas2.set_mode("crop", ref2.uid)
         pump(150)
         canvas2.set_crop_rect(QRectF(100, 100, 250, 300))
         ok, _ = canvas2.apply_crop()

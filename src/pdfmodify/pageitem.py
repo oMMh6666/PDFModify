@@ -158,6 +158,14 @@ class AnnotationItem(QGraphicsObject):
         self.uid = uid
         self.page = page
         self.ann = annotation
+        # 最近一次已提交给 QGraphicsScene 索引的几何副本：画布里的 Annotation 列表
+        # 与这里的 self.ann 共享同一个可变对象，拖动/旋转/缩放/改字号/再编辑文本都是
+        # 先原地改它、再调 set_annotation()。若直接 prepareGeometryChange，boundingRect
+        # 已是新值，Qt 的 QGraphicsSceneBspTreeIndex 会按新矩形去旧叶子 removeAll，
+        # 旧矩形叶子残留指针；之后“应用标注”删除图元再重绘就会踩悬空指针崩溃
+        # （0xC0000005，Qt6Widgets QGraphicsSceneBspTree::items）。先回退旧副本，
+        # 让索引按旧几何把我安全移出去，再换成新几何。（与 SignatureItem._committed_sig 同款）
+        self._committed_ann = annotation.clone()
         self.selected = False
         self.setAcceptedMouseButtons(Qt.NoButton)
         self.setAcceptHoverEvents(False)
@@ -167,8 +175,13 @@ class AnnotationItem(QGraphicsObject):
         return self.ann
 
     def set_annotation(self, annotation: Annotation) -> None:
+        if annotation is self.ann:
+            # 同一个对象被原地改了几何：先换回已提交的旧副本，让 prepareGeometryChange
+            # 按旧 boundingRect 正确地从场景索引里移除，再换上新几何。
+            self.ann = self._committed_ann
         self.prepareGeometryChange()
         self.ann = annotation
+        self._committed_ann = annotation.clone()
         self.update()
 
     def set_selected(self, selected: bool) -> None:

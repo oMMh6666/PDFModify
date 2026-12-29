@@ -325,16 +325,34 @@ def ensure_icon() -> None:
         subprocess.run([PY, maker], check=True)
 
 
+def _write_version_info(version: str) -> str:
+    """按 __version__ 生成 PyInstaller 版本资源，避免升版本后 exe 属性里的版本号还停在旧值。"""
+    nums = [int(x) for x in (version.split(".") + ["0", "0", "0", "0"])[:4]]
+    text = open(os.path.join(ASSETS, "version_info.txt"), encoding="utf-8").read()
+    quad = ", ".join(str(n) for n in nums)
+    dotted = ".".join(str(n) for n in nums)
+    text = re.sub(r"filevers=\(\d+, \d+, \d+, \d+\)", f"filevers=({quad})", text)
+    text = re.sub(r"prodvers=\(\d+, \d+, \d+, \d+\)", f"prodvers=({quad})", text)
+    text = re.sub(r"StringStruct\('FileVersion', '[^']*'\)", f"StringStruct('FileVersion', '{dotted}')", text)
+    text = re.sub(r"StringStruct\('ProductVersion', '[^']*'\)", f"StringStruct('ProductVersion', '{dotted}')", text)
+    path = os.path.join(BUILD, f"version_info_{version}.txt")
+    os.makedirs(BUILD, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    return path
+
+
 def build(onefile: bool) -> str:
     name = "PDFModify" if not onefile else "PDFModify_single"
     distpath = os.path.join(DIST, name)
     workpath = os.path.join(BUILD, name)
+    version_info = _write_version_info(app_version())
     cmd = [
         PY, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--windowed", "--noupx",
         "--name", "PDFModify",
         "--icon", ICON,
-        "--version-file", os.path.join(ASSETS, "version_info.txt"),
+        "--version-file", version_info,
         "--distpath", distpath,
         "--workpath", workpath,
         "--specpath", workpath,

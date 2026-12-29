@@ -1079,6 +1079,8 @@ class MainWindow(QMainWindow):
         if not self.model.pages:
             self._flash("请先打开 PDF 再置入签名")
             return
+        if self._block_tool("signature"):
+            return
         self.canvas.place_signature_centered(image_path)
 
     def _schedule_toolbar_layout(self) -> None:
@@ -1181,6 +1183,86 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # 状态刷新
     # ------------------------------------------------------------------ #
+    def _tool_conflict_message(self, target: str) -> str:
+        """工具不穿插（裁剪 / 标注 / 签名同一时刻只能有一个待应用）。
+
+        返回不能进入 target 的原因；空串表示可以进入。
+        """
+        canvas = self.canvas
+        if target == "crop":
+            if canvas.annotation_count() > 0:
+                return ("还有未应用的标注。\n"
+                        "请先点标注条上的「应用标注」或「清除标注」，再来裁剪页面。")
+            if canvas.signature_count() > 0:
+                return ("还有未应用的签名。\n"
+                        "请先点签名条上的「应用签名」或「清除签名」，再来裁剪页面。")
+            return ""
+        if target == "annot":
+            if canvas.mode == "crop":
+                return ("裁剪还没有完成。\n"
+                        "请先点裁剪条上的「应用裁剪」（或退出裁剪），再用标注。")
+            if canvas.signature_count() > 0:
+                return ("还有未应用的签名。\n"
+                        "请先点签名条上的「应用签名」或「清除签名」，再用标注。")
+            return ""
+        if target == "signature":
+            if canvas.mode == "crop":
+                return ("裁剪还没有完成。\n"
+                        "请先点裁剪条上的「应用裁剪」（或退出裁剪），再置入签名。")
+            if canvas.annotation_count() > 0:
+                return ("还有未应用的标注。\n"
+                        "请先点标注条上的「应用标注」或「清除标注」，再置入签名。")
+            return ""
+        return ""
+
+    def _block_tool(self, target: str) -> bool:
+        """工具互斥检查：不能进入时提示并返回 True；可以进入返回 False。"""
+        message = self._tool_conflict_message(target)
+        if not message:
+            return False
+        self._flash(message.replace("\n", " "))
+        QMessageBox.information(self, "工具不能穿插使用", message)
+        return True
+
+    def _refresh_tool_exclusion(self) -> None:
+        """按「工具不穿插」同步 裁剪 / 标注 / 签名 三个入口的可用状态与提示。
+
+        - 裁剪进行中（裁剪框还没应用）→ 不能进标注、不能置入签名
+        - 有未应用的标注 → 不能进裁剪、不能置入签名
+        - 有未应用的签名 → 不能进裁剪、不能进标注
+        当前正在用的那项始终可点（用来退出）；被挡住的那项置灰并把原因写进悬停提示。
+        """
+        if not hasattr(self, "act_annot") or not hasattr(self, "act_crop"):
+            return
+        has_pages = bool(self.model.pages)
+        if not hasattr(self, "_tool_tip_defaults"):
+            self._tool_tip_defaults = {
+                "annot": self.act_annot.toolTip(),
+                "crop": self.act_crop.toolTip(),
+                "signature": self.act_signature.toolTip(),
+            }
+        tip = self._tool_tip_defaults
+        canvas = self.canvas
+        mode = canvas.mode
+        annot_pending = canvas.annotation_count() > 0
+        sig_pending = canvas.signature_count() > 0
+        crop = mode == "crop"
+        annot = mode == "annot"
+        annot_ok = has_pages and not sig_pending and (annot or not crop)
+        annot_msg = self._tool_conflict_message("annot") if has_pages else ""
+        crop_ok = (has_pages and mode != "form"
+                   and not annot_pending and not sig_pending)
+        crop_msg = self._tool_conflict_message("crop") if has_pages else ""
+        sig_ok = (has_pages and mode == "browse" and bool(canvas.signature_paths)
+                  and not annot_pending and not sig_pending)
+        sig_msg = self._tool_conflict_message("signature") if has_pages else ""
+        self.act_annot.setEnabled(annot_ok)
+        self.act_crop.setEnabled(crop_ok)
+        self.act_signature.setEnabled(sig_ok)
+        self.act_annot.setToolTip(annot_msg.replace("\n", " ") if annot_msg and not annot_ok else tip["annot"])
+        self.act_crop.setToolTip(crop_msg.replace("\n", " ") if crop_msg and not crop_ok else tip["crop"])
+        self.act_signature.setToolTip(sig_msg.replace("\n", " ") if sig_msg and not sig_ok else tip["signature"])
+
     def _refresh_actions(self) -> None:
         has_pages = bool(self.model.pages)
         has_sel = bool(self.canvas.selection)
@@ -1202,13 +1284,10 @@ class MainWindow(QMainWindow):
         self.act_split.setEnabled(has_pages and not form and not crop)
         self.act_form.setEnabled(has_form)
         self.act_redact.setEnabled(has_pages)
-        self.act_annot.setEnabled(has_pages)
-        self.act_crop.setEnabled(has_pages and not form)
-        # 签名栏与浏览页面右键「签名」一致：必须有页面 + 浏览模式 + 已设置至少一张签名；
-        # 任何一条不满足都置灰，并且没有页面时不出现下拉 combobox。
-        sig_ready = has_pages and mode == "browse" and bool(self.canvas.signature_paths)
-        self.act_signature.setEnabled(sig_ready)
-        if not sig_ready and self._sig_toolbar_menu is not None and self._sig_toolbar_menu.isVisible():
+        # 裁剪 / 标注 / 签名：工具不穿插，互斥状态统一在这里刷新
+        self._refresh_tool_exclusion()
+        # 签名栏与浏览页面右键「签名」一致：置灰时收起下拉层
+        if not self.act_signature.isEnabled() and self._sig_toolbar_menu is not None and self._sig_toolbar_menu.isVisible():
             self._sig_toolbar_menu.close()
         if has_pages != self._sig_toolbar_has_pages:
             self._rebuild_signature_toolbar()
@@ -1312,6 +1391,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_annot_apply"):
             self.btn_annot_apply.setEnabled(count > 0)
             self.btn_clear_annotations.setEnabled(count > 0)
+        # 标注待应用状态变了：裁剪 / 签名的入口跟着互斥刷新
+        self._refresh_tool_exclusion()
         if hasattr(self, "lbl_stats"):
             self._update_status()
 
@@ -1813,6 +1894,10 @@ class MainWindow(QMainWindow):
         if enabled and not self.model.pages:
             self._refresh_actions()
             return
+        if enabled and self._block_tool("crop"):
+            # 还有未应用的标注 / 签名：不允许穿插进裁剪，按钮勾选状态退回去
+            self._refresh_actions()
+            return
         if enabled:
             ref = self.canvas.current_ref()
             self.crop_bar.setVisible(True)
@@ -1853,6 +1938,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _set_annot_mode(self, enabled: bool) -> None:
         if enabled and not self.model.pages:
+            self._refresh_actions()
+            return
+        if enabled and self._block_tool("annot"):
+            # 裁剪还没应用完 / 还有未应用的签名：不允许穿插进标注，勾选状态退回去
             self._refresh_actions()
             return
         if enabled:
@@ -2031,6 +2120,8 @@ class MainWindow(QMainWindow):
             if self.signature_bar.isVisible() != want:
                 self.signature_bar.setVisible(want)
                 self._activate_central_layout()
+        # 签名待应用状态变了：裁剪 / 标注的入口跟着互斥刷新
+        self._refresh_tool_exclusion()
         if hasattr(self, "lbl_stats"):
             self._update_status()
 

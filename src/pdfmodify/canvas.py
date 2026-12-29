@@ -491,6 +491,11 @@ class Canvas(QGraphicsView):
         zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
         if abs(zoom - self.zoom) < 1e-6:
             return
+        # 选中的标注 / 签名在 boundingRect 里含 30/zoom 的手柄边距，zoom 一变包围盒
+        # 就跟着变；先按旧缩放通知场景索引把图元移出去，避免 BSP 旧叶子残留指针。
+        for sel_item in (self.selected_annotation, self.selected_signature):
+            if sel_item is not None:
+                sel_item.prepareGeometryChange()
         anchor = anchor_view or QPoint(self.viewport().width() // 2,
                                        self.viewport().height() // 2)
         target_scene = self.mapToScene(anchor)
@@ -1132,6 +1137,10 @@ class Canvas(QGraphicsView):
         if not sig_paths:
             act_sig.setEnabled(False)
             act_sig.setToolTip("尚未设置签名：请先在「编辑 → 设置签名...」里添加带透明通道的 PNG")
+        elif self.annotation_count() > 0:
+            # 工具不穿插：还有未应用的标注时不许置入签名
+            act_sig.setEnabled(False)
+            act_sig.setToolTip("还有未应用的标注：请先点「应用标注」或「清除标注」，再置入签名")
         elif len(sig_paths) == 1:
             act_sig.setToolTip("把签名 PNG 放到鼠标位置")
         else:
@@ -1832,6 +1841,12 @@ class Canvas(QGraphicsView):
     def place_signature_at(self, page: PageItem, local: QPointF,
                            image_path: str | None = None) -> bool:
         """把指定签名 PNG 放到页面本地坐标 local 附近（居中，自动限制在页面内）。"""
+        if self.mode == "crop":
+            self.statusMessage.emit("裁剪还没完成：请先点「应用裁剪」或退出裁剪，再置入签名")
+            return False
+        if self.annotation_count() > 0:
+            self.statusMessage.emit("还有未应用的标注：请先点「应用标注」或「清除标注」，再置入签名")
+            return False
         available = self._available_signature_paths()
         if image_path is None:
             if not available:
@@ -2400,7 +2415,7 @@ class Canvas(QGraphicsView):
             kept_anns = [ann for ann in anns if has_overlap(ann.visual_bbox())]
             if len(kept_anns) != len(anns) and self.selected_annotation is not None:
                 if self.selected_annotation.uid == uid:
-                    self.selected_annotation = None
+                    self._select_annotation(None)
             self.annotations[uid] = kept_anns
 
         sigs = self.signatures.get(uid)
@@ -2408,7 +2423,7 @@ class Canvas(QGraphicsView):
             kept_sigs = [sig for sig in sigs if has_overlap(sig.visual_bbox())]
             if len(kept_sigs) != len(sigs) and self.selected_signature is not None:
                 if self.selected_signature.uid == uid:
-                    self.selected_signature = None
+                    self._select_signature(None)
             self.signatures[uid] = kept_sigs
 
     def apply_crop(self) -> tuple[bool, str]:
