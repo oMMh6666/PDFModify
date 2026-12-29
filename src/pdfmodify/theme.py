@@ -37,6 +37,9 @@ DARK = {
     "border": "#33363B",
     "text": "#E6E9EE",
     "text_dim": "#9AA0A8",
+    # 禁用控件（工具栏图标/按钮文字）用：深色底上压到约 3:1 对比度，一眼看出不可用，
+    # 又不像纯黑那样看不见形状（参考 VS Code Dark+ / GitHub Dark 的 disabled 灰阶）
+    "text_disabled": "#6C727A",
     "accent": "#2F7BF6",
     "accent_hover": "#4A8CF8",
     "danger": "#E5484D",
@@ -50,6 +53,7 @@ LIGHT = {
     "border": "#D6DAE0",
     "text": "#1F2328",
     "text_dim": "#6B7280",
+    "text_disabled": "#6B7280",
     "accent": "#2F7BF6",
     "accent_hover": "#4A8CF8",
     "danger": "#D93F42",
@@ -137,7 +141,7 @@ def stylesheet(theme: str) -> str:
         background: {c['accent']};
         color: #FFFFFF;
     }}
-    QToolButton:disabled, QPushButton:disabled {{ color: {c['text_dim']}; }}
+    QToolButton:disabled, QPushButton:disabled {{ color: {c['text_disabled']}; }}
     QPushButton#primary {{
         background: {c['accent']};
         color: #FFFFFF;
@@ -273,7 +277,7 @@ def apply_palette(app, theme: str) -> None:
     palette.setColor(QPalette.ToolTipBase, QColor(c["panel_alt"]))
     palette.setColor(QPalette.ToolTipText, QColor(c["text"]))
     palette.setColor(QPalette.PlaceholderText, QColor(c["text_dim"]))
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(c["text_dim"]))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(c["text_dim"]))
+    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(c["text_disabled"]))
+    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(c["text_disabled"]))
     app.setPalette(palette)
     app.setStyleSheet(stylesheet(theme))

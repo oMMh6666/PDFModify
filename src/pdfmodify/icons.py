@@ -254,12 +254,19 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawEllipse(QRectF(24, 24, 16, 16))
 
 
-def icon_color(theme: str) -> QColor:
-    return QColor("#D8DCE2") if str(theme).lower() != "light" else QColor("#333A42")
+def icon_color(theme: str, disabled: bool = False) -> QColor:
+    if str(theme).lower() == "light":
+        return QColor("#333A42")
+    if disabled:
+        # 显式给深色模式的禁用态用更暗的灰：Qt 自动灰度会把 #D8DCE2 只压到 #C0C1C4，
+        # 在深色工具栏上几乎和可用图标一样亮。浅色仍交给 Qt 默认灰度（观感已合适）。
+        from .theme import colors
+        return QColor(colors(theme)["text_disabled"])
+    return QColor("#D8DCE2")
 
 
-def make_icon(name: str, theme: str = "dark") -> QIcon:
-    # 按 1.5 倍像素绘制（96px 源图缩到 17~20px 显示），小字与细线才不发糊
+def _render_icon(name: str, theme: str, disabled: bool = False) -> QPixmap:
+    # 按 2 倍像素绘制（128px 源图缩到 17~20px 显示），小字与细线才不发糊
     scale = 2.0
     side = int(SIZE * scale)
     pm = QPixmap(side, side)
@@ -268,9 +275,16 @@ def make_icon(name: str, theme: str = "dark") -> QIcon:
     painter.setRenderHint(QPainter.Antialiasing, True)
     painter.setRenderHint(QPainter.TextAntialiasing, True)
     painter.scale(scale, scale)
-    _draw(name, painter, icon_color(theme))
+    _draw(name, painter, icon_color(theme, disabled))
     painter.end()
-    return QIcon(pm)
+    return pm
+
+
+def make_icon(name: str, theme: str = "dark") -> QIcon:
+    icon = QIcon(_render_icon(name, theme))
+    if str(theme).lower() != "light":
+        icon.addPixmap(_render_icon(name, theme, disabled=True), QIcon.Disabled, QIcon.Off)
+    return icon
 
 
 # 定稿图标参数（与 tests/icon_design_pdf.py 的 A 版一致）
