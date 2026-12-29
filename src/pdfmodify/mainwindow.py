@@ -911,6 +911,8 @@ class MainWindow(QMainWindow):
     def _apply_icons(self) -> None:
         for act, name in self._icon_map.items():
             act.setIcon(make_icon(name, self.theme_name))
+        if hasattr(self, "act_assoc"):
+            self._refresh_assoc_action()
 
     # 工具栏按钮上显示在图标下方的短文字（菜单里仍保留完整名称）
     TOOLBAR_LABELS = (
@@ -2389,6 +2391,8 @@ class MainWindow(QMainWindow):
     def _refresh_assoc_action(self) -> None:
         self.act_assoc.setText(fileassoc.menu_text())
         self.act_assoc.setEnabled(fileassoc.winreg is not None)
+        associated = fileassoc.is_associated() if fileassoc.winreg is not None else False
+        self.act_assoc.setIcon(make_icon("assoc_on" if associated else "assoc_off", self.theme_name))
 
     def toggle_pdf_association(self) -> None:
         if fileassoc.is_associated():

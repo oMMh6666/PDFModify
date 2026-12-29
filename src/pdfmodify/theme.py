@@ -44,6 +44,9 @@ DARK = {
     "accent_hover": "#4A8CF8",
     "danger": "#E5484D",
     "warn": "#F5A524",
+    # 菜单状态图标用的低饱和绿/红（不刺眼，深色底上仍清晰）
+    "ok_muted": "#7FA88A",
+    "danger_muted": "#CE8A8A",
 }
 
 LIGHT = {
@@ -58,6 +61,9 @@ LIGHT = {
     "accent_hover": "#4A8CF8",
     "danger": "#D93F42",
     "warn": "#B45309",
+    # 菜单状态图标用的低饱和绿/红（浅色底上不鲜艳、不刺眼）
+    "ok_muted": "#5A8F68",
+    "danger_muted": "#B56A6A",
 }
 
 

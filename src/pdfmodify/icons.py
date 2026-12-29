@@ -243,6 +243,18 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawLine(QPointF(44, 26), QPointF(52, 34))
         painter.drawLine(QPointF(44, 42), QPointF(52, 34))
 
+    elif name == "assoc_on":
+        # 文件菜单「PDF 已关联本程序」：绿色对勾
+        painter.setPen(_pen(color, 7.0))
+        painter.drawLine(QPointF(14, 34), QPointF(26, 46))
+        painter.drawLine(QPointF(26, 46), QPointF(51, 18))
+
+    elif name == "assoc_off":
+        # 文件菜单「未关联」：红色叉
+        painter.setPen(_pen(color, 7.0))
+        painter.drawLine(QPointF(18, 18), QPointF(46, 46))
+        painter.drawLine(QPointF(46, 18), QPointF(18, 46))
+
     elif name == "about":
         painter.drawEllipse(QRectF(12, 12, 40, 40))
         painter.drawLine(QPointF(32, 29), QPointF(32, 44))
@@ -275,7 +287,14 @@ def _render_icon(name: str, theme: str, disabled: bool = False) -> QPixmap:
     painter.setRenderHint(QPainter.Antialiasing, True)
     painter.setRenderHint(QPainter.TextAntialiasing, True)
     painter.scale(scale, scale)
-    _draw(name, painter, icon_color(theme, disabled))
+    color = icon_color(theme, disabled)
+    if not disabled:
+        from .theme import colors
+        if name == "assoc_on":
+            color = QColor(colors(theme)["ok_muted"])
+        elif name == "assoc_off":
+            color = QColor(colors(theme)["danger_muted"])
+    _draw(name, painter, color)
     painter.end()
     return pm
 
