@@ -33,7 +33,7 @@ EXCLUDES = [
     "tkinter", "unittest", "pydoc_data", "test", "lib2to3", "xmlrpc", "pdb",
 ]  # 注意：Pillow（PIL）现在用于签名 PNG 的透明通道/任意角旋转，不能再排除
 
-README = """PDFModify —— 简易 PDF 修改工具（绿色版，免安装）
+README = """PDFModify —— 高效 PDF 修改工具（绿色版，免安装）
 =====================================================
 
 运行

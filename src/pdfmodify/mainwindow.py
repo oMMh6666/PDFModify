@@ -2894,7 +2894,7 @@ class MainWindow(QMainWindow):
         repo_url = "https://github.com/oMMh6666/PDFModify"
         html = (
             f"<b>{APP_NAME} {__version__}</b><br>"
-            "轻量 PDF 拼装工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印（带预览）、加密。<br><br>"
+            "高效 PDF 修改工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印（带预览）、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "开源协议：<b>MIT License</b>（详见仓库 LICENSE）<br>"
