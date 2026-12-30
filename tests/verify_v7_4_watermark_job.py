@@ -8,6 +8,8 @@
    点窗口关闭时若正在处理，先取消再关闭。
 4) 失败：后台异常时原文档不变、对话框显示失败原因并可重新应用。
 5) 多文档异步水印一步撤销；大量页面（60 页）后台处理进度到总数、不崩溃。
+6) 空白页 / 异常 MediaBox·CropBox（如 MediaBox 带极小负偏移，set_cropbox 报
+   CropBox not in MediaBox）整批加水印不失败，页面框保持不变且水印实际渲染出来。
 
 运行：.venv\\Scripts\\python.exe tests\\verify_v7_4_watermark_job.py
 """
@@ -407,6 +409,88 @@ def main() -> int:
           seen["busy"] and seen["dialog_stayed"] and seen["progress_visible"], str(seen))
     check("模态流程完成后 4 页均写入水印并自动关闭",
           win._wm_job is None and has_wm(doc_modal) and not win.canvas._render_paused)
+
+    print("\n[8. 空白页 / 异常 MediaBox·CropBox（CropBox not in MediaBox 回归）]")
+    odd_path = os.path.join(TMP, "odd_blank_pages.pdf")
+    odd_doc = fitz.open()
+    # 第 1 页：与用户反馈文件第 4 页相同的空白页（MediaBox/CropBox 同起点 -14.1732，
+    # fitz 读取的 CropBox 会超出 MediaBox，set_cropbox(mediabox) 直接报错）
+    p1 = odd_doc.new_page(width=842.4, height=609.853)
+    odd_doc.xref_set_key(p1.xref, "MediaBox", "[0 -14.1732 842.4 595.68]")
+    odd_doc.xref_set_key(p1.xref, "CropBox", "[0 -14.1732 842.4 581.507]")
+    odd_doc.xref_set_key(p1.xref, "Rotate", "90")
+    # 第 2 页：普通无内容空白页（无 Contents / 图片 / 绘制，旋转 270）
+    p2 = odd_doc.new_page(width=595.68, height=842.4)
+    p2.set_rotation(270)
+    # 第 3 页：末尾几页那种 MediaBox 带极小负偏移、CropBox 仅差 0.00006pt 的页面
+    p3 = odd_doc.new_page(width=842.4, height=609.853)
+    odd_doc.xref_set_key(p3.xref, "MediaBox", "[0 -0.0000305176 842.4 609.853]")
+    odd_doc.xref_set_key(p3.xref, "CropBox", "[0 -0.0000305176 842.4 595.68]")
+    odd_doc.xref_set_key(p3.xref, "Rotate", "90")
+    odd_doc.save(odd_path)
+    odd_doc.close()
+
+    odd_doc = fitz.open(odd_path)
+    raw_before_odd = [{k: odd_doc.xref_get_key(odd_doc.load_page(i).xref, k)
+                       for k in ("MediaBox", "CropBox", "Rotate")} for i in range(3)]
+    rects_before_odd = [tuple(round(v, 2) for v in odd_doc.load_page(i).rect) for i in range(3)]
+    pix_before = odd_doc.load_page(0).get_pixmap(matrix=fitz.Matrix(0.5, 0.5), alpha=False)
+    odd_spec = {"text": "内部资料", "color": "#808080", "opacity": 0.25,
+                "angle": -45.0, "density": 50, "size": 36, "bold": True}
+    try:
+        wm_pages_done, wm_tiles_done = pdfcore.apply_watermark_pages(odd_doc, [0, 1, 2], odd_spec)
+        odd_ok = True
+        odd_err = ""
+    except Exception as exc:  # noqa: BLE001
+        wm_pages_done, wm_tiles_done, odd_ok, odd_err = 0, 0, False, repr(exc)
+    check("异常空白页整批加水印不再因 CropBox not in MediaBox 失败",
+          odd_ok and wm_pages_done == 3 and wm_tiles_done >= 3,
+          f"ok={odd_ok} pages={wm_pages_done} tiles={wm_tiles_done} {odd_err}")
+    check("异常空白页与普通空白页都实际写入并提取到水印文字",
+          all("内部资料" in odd_doc.load_page(i).get_text() for i in range(3)))
+    check("异常页面原始 MediaBox / CropBox / Rotate 保持不变",
+          all(raw_before_odd[i] == {k: odd_doc.xref_get_key(odd_doc.load_page(i).xref, k)
+                                    for k in ("MediaBox", "CropBox", "Rotate")}
+              for i in range(3)))
+    check("异常空白页页面尺寸（rect）保持不变",
+          rects_before_odd == [tuple(round(v, 2) for v in odd_doc.load_page(i).rect)
+                               for i in range(3)])
+    pix_odd = odd_doc.load_page(0).get_pixmap(matrix=fitz.Matrix(0.5, 0.5), alpha=False)
+    before_nonwhite = sum(1 for k in range(0, len(pix_before.samples), 3)
+                          if pix_before.samples[k] < 250)
+    after_nonwhite = sum(1 for k in range(0, len(pix_odd.samples), 3)
+                         if pix_odd.samples[k] < 250)
+    check("异常空白页原本为空白，加水印后实际渲染出灰色水印像素",
+          before_nonwhite == 0 and after_nonwhite > 1000,
+          f"before={before_nonwhite} after={after_nonwhite}")
+    # 正常裁剪页仍走展开 CropBox 的路径，并保持裁剪框不被破坏
+    crop_path = os.path.join(TMP, "crop_rot.pdf")
+    crop_doc = fitz.open()
+    cp = crop_doc.new_page(width=595, height=842)
+    cp.insert_text((80, 100), "Crop base text", fontsize=14)
+    cp.set_rotation(90)
+    crop_doc.save(crop_path)
+    crop_doc.close()
+    crop_doc = fitz.open(crop_path)
+    cp = crop_doc.load_page(0)
+    cp.set_cropbox(fitz.Rect(40, 60, 500, 700))
+    raw_crop_before = crop_doc.xref_get_key(crop_doc.load_page(0).xref, "CropBox")
+    plan_crop = pdfcore.prepare_watermark(odd_spec)
+    try:
+        t_crop = pdfcore.apply_watermark_page(crop_doc, 0, plan_crop)
+        crop_ok = t_crop > 0 and "内部资料" in crop_doc.load_page(0).get_text()
+        crop_err = ""
+    except Exception as exc:  # noqa: BLE001
+        crop_ok, crop_err = False, repr(exc)
+    finally:
+        plan_crop.close()
+    raw_crop_after = crop_doc.xref_get_key(crop_doc.load_page(0).xref, "CropBox")
+    check("普通裁剪页水印仍正常应用", crop_ok, f"ok={crop_ok} {crop_err}")
+    check("普通裁剪页水印后 CropBox 原样恢复",
+          raw_crop_before == raw_crop_after,
+          f"{raw_crop_before} -> {raw_crop_after}")
+    odd_doc.close()
+    crop_doc.close()
 
     print(f"\n==== 结果：{len(PASS)} 通过，{len(FAIL)} 失败 ====")
     if FAIL:

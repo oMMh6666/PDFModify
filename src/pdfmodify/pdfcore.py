@@ -1313,22 +1313,37 @@ def _prepare_watermark_font(text: str, bold: bool) -> tuple[str, "fitz.Font", st
 
 def _stamp_overlay_page(doc: fitz.Document, page_no: int, page_rect: "fitz.Rect",
                         overlay: fitz.Document) -> None:
-    """把同尺寸透明叠加页贴到目标页最上方（兼容 /Rotate 与已被裁剪的 CropBox）。"""
+    """把同尺寸透明叠加页贴到目标页最上方（兼容 /Rotate 与已被裁剪的 CropBox）。
+
+    普通裁剪页临时把 CropBox 展开到 MediaBox 再贴图（绕开 PyMuPDF 的偏移问题）；
+    少数页面（常见于扫描/排版软件生成的空白页）MediaBox 与 CropBox 的原始坐标
+    不规范，PyMuPDF 会报「CropBox not in MediaBox」而无法展开。这时不改 page box，
+    直接按当前可见页贴图，保证空白页/异常页也能加水印、不中断整批处理。
+    """
     page = doc.load_page(page_no)
-    saved_crop = _normalized(fitz.Rect(page.cropbox)) if _page_is_cropped(page) else None
-    try:
-        if saved_crop is not None:
+    saved_crop = None
+    expanded = False
+    target_rect = None
+    if _page_is_cropped(page):
+        saved_crop = _normalized(fitz.Rect(page.cropbox))
+        try:
             full_visual = _visual_rect_to_full_visual(page, page_rect)
             page.set_cropbox(page.mediabox)
+            expanded = True
             page = doc.load_page(page_no)
             target_rect = _rect_mul(full_visual, page.derotation_matrix)
-        else:
-            target_rect = _rect_mul(page_rect, page.derotation_matrix)
-        target_rect.normalize()
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("水印页无法展开 CropBox，改为按当前可见页贴图 page=%s: %s", page_no, exc)
+            page = doc.load_page(page_no)
+            target_rect = None
+    if target_rect is None:
+        target_rect = _rect_mul(page_rect, page.derotation_matrix)
+    target_rect.normalize()
+    try:
         page.show_pdf_page(target_rect, overlay, 0, overlay=True,
                            keep_proportion=False, rotate=int(page.rotation) % 360)
     finally:
-        if saved_crop is not None:
+        if expanded and saved_crop is not None:
             try:
                 restore = doc.load_page(page_no)
                 restore.set_cropbox(saved_crop)
