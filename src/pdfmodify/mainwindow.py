@@ -34,9 +34,9 @@ from .theme import apply_palette, system_theme
 # 所以 `from pdfmodify.mainwindow import SaveDialog` 以及测试里
 # `mainwindow.SaveDialog = ...` 的替换写法都照常有效。
 _LAZY_ATTRS: dict[str, str] = {
-    "JpegExportDialog": "dialogs", "NupDialog": "dialogs", "PasswordDialog": "dialogs",
-    "SaveDialog": "dialogs", "SignatureDialog": "dialogs", "SplitDialog": "dialogs",
-    "signature_preview_pixmap": "dialogs",
+    "ExtractDialog": "dialogs", "JpegExportDialog": "dialogs", "NupDialog": "dialogs",
+    "PasswordDialog": "dialogs", "SaveDialog": "dialogs", "SignatureDialog": "dialogs",
+    "SplitDialog": "dialogs", "signature_preview_pixmap": "dialogs",
     # V7.3：水印设置对话框及其参数/预览全部懒加载——不点「水印」不导入 watermarks
     "WatermarkDialog": "watermarks",
     # V7.4：水印后台逐页处理线程（同样懒加载，只有点「应用水印」才开始处理）
@@ -900,7 +900,7 @@ class MainWindow(QMainWindow):
             self.act_rot_left: "左转 90°（Ctrl+Shift+R）",
             self.act_rot_right: "右转 90°（Ctrl+R）",
             self.act_delete: "删除选中页（Del）",
-            self.act_extract: "把选中页单独提取成 PDF（Ctrl+E）",
+            self.act_extract: "提取选中页（Ctrl+E）：单页模式每页一个 PDF，或整体模式合并成一个 PDF",
             self.act_nup: "拼版：多页合并到一张纸（Ctrl+M）",
             self.act_split: "拆分页面：把一页按行列切成多张（Ctrl+Shift+M）——拼版的反向，可设重合度",
             self.act_assoc: "把 .pdf 文件交给本程序打开（只改当前用户的关联设置，可随时取消）",
@@ -2720,6 +2720,11 @@ class MainWindow(QMainWindow):
             return 0, len(refs)
 
     def extract_selected(self) -> None:
+        """提取选中页（V7.6）：弹出 ExtractDialog 选「单页模式 / 整体模式」，位置自动默认到桌面。
+
+        - 单页模式：桌面新建 <原文件名>-单页提取-YYYYMMddHHmmss 目录，每页一个 <原文件名>_001.pdf；
+        - 整体模式：桌面保存 <原文件名>-提取-YYYYMMddHHmmss.pdf（合并选中页）。
+        """
         if self.canvas.mode == "form":
             self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再提取")
             return
@@ -2727,19 +2732,25 @@ class MainWindow(QMainWindow):
         if not refs:
             self._flash("先选中要提取的页面")
             return
-        start = self.settings.get("last_dir") or ""
         infos = list(self.model.docs.values())
-        base = os.path.splitext(infos[0].name)[0] if infos else "提取"
-        default = os.path.join(start, f"{base}-提取{len(refs)}页.pdf")
-        path, _ = QFileDialog.getSaveFileName(self, "提取为 PDF", native_path(default),
-                                              "PDF 文件 (*.pdf)")
-        if not path:
+        stem = os.path.splitext(infos[0].name)[0] if infos else "提取"
+        total_pages = len(self.model.pages)
+        # 提取出的页保留当前文档里的页码（1 起），方便对回原文件
+        numbers = [self.model.index_of(ref.uid) + 1 for ref in refs]
+        extract_dialog = _lazy_attr("ExtractDialog")
+        dialog = extract_dialog(stem, numbers, total_pages, self._desktop_dir(), self)
+        if dialog.exec() != QDialog.Accepted:
             return
-        path = native_path(path)
-        if not path.lower().endswith(".pdf"):
-            path += ".pdf"
         if not self._commit_pending_annotations():
             return
+        target = native_path(dialog.target())
+        if dialog.mode() == dialog.MODE_SINGLE:
+            self._extract_pages_as_files(refs, numbers, total_pages, stem, target)
+        else:
+            self._extract_pages_to_file(refs, target)
+
+    def _extract_pages_to_file(self, refs: list, path: str) -> None:
+        """整体模式：把选中页合并提取成一个 PDF 文件。"""
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             written, problems = pdfcore.export_pages(self.model.export_items(refs), path)
@@ -2748,11 +2759,70 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提取失败", str(exc))
             return
         QApplication.restoreOverrideCursor()
-        self.settings.set("last_dir", os.path.dirname(path))
-        self.settings.save()
         self._flash(f"已提取 {written} 页 → {os.path.basename(path)}")
         if problems:
             QMessageBox.warning(self, "提取时有问题", "\n".join(problems[:6]))
+
+    def _extract_pages_as_files(self, refs: list, numbers: list[int], total_pages: int,
+                                stem: str, out_dir: str) -> None:
+        """单页模式：每页单独提取成一个 PDF，全部放进 out_dir（不存在则新建）。"""
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法创建提取目录", f"{out_dir}\n{exc}")
+            return
+        pad = max(3, len(str(total_pages)))
+        total = len(refs)
+        progress = QProgressDialog("正在提取 PDF…", "取消", 0, total, self)
+        progress.setWindowTitle("提取选中页")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        QApplication.processEvents()
+        written = 0
+        problems: list[str] = []
+        cancelled = False
+        for index, ref in enumerate(refs):
+            if progress.wasCanceled():
+                cancelled = True
+                break
+            number = numbers[index]
+            out_path = os.path.join(out_dir, f"{stem}_{number:0{pad}d}.pdf")
+            progress.setLabelText(
+                f"正在提取 PDF…（{index + 1}/{total}）{os.path.basename(out_path)}")
+            QApplication.processEvents()
+            try:
+                items = self.model.export_items([ref])
+                if not items:
+                    raise pdfcore.PdfError("来源文档已关闭")
+                page_written, page_problems = pdfcore.export_pages(items, out_path)
+                written += page_written
+                problems.extend(f"第 {number} 页：{p}" for p in page_problems)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"第 {number} 页：{exc}")
+            progress.setValue(index + 1)
+        progress.close()
+        progress.deleteLater()
+
+        folder_name = os.path.basename(out_dir)
+        if cancelled and written == 0:
+            try:
+                os.rmdir(out_dir)   # 一份都没写出来：别留一个空目录
+            except OSError:
+                pass
+        if written == 0:
+            if cancelled:
+                self._flash("已取消提取")
+            else:
+                QMessageBox.warning(self, "提取失败",
+                                    "\n".join(problems[:8]) or "没有提取出任何页面")
+            return
+        if cancelled:
+            self._flash(f"已取消：已提取 {written}/{total} 页 → {folder_name}")
+        else:
+            self._flash(f"已将 {written} 页分别提取为独立 PDF → {folder_name}")
+        if problems:
+            QMessageBox.warning(self, "提取时有问题", "\n".join(problems[:8]))
 
     @staticmethod
     def _desktop_dir() -> str:

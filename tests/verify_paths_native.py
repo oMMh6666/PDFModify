@@ -45,14 +45,26 @@ def pump(ms: int = 80) -> None:
         time.sleep(0.005)
 
 
-class _FakeSaveDialog:
-    """替身：QFileDialog.getSaveFileName 返回一个正斜杠路径。"""
+class _FakeExtractDialog:
+    """替身：绕过提取对话框，返回一个正斜杠路径的目标（整体模式）。"""
 
+    MODE_SINGLE = "single"
+    MODE_WHOLE = "whole"
+    Accepted = 1
     payload: str = ""
+    seen_default: str = ""
 
-    @staticmethod
-    def getSaveFileName(parent, title, start, filt):  # noqa: N802
-        return _FakeSaveDialog.payload, ""
+    def __init__(self, stem, page_numbers, total_pages, default_dir, parent=None) -> None:
+        _FakeExtractDialog.seen_default = default_dir
+
+    def exec(self) -> int:
+        return _FakeExtractDialog.Accepted
+
+    def mode(self) -> str:
+        return self.MODE_WHOLE
+
+    def target(self) -> str:
+        return _FakeExtractDialog.payload
 
 
 class _FakeSaveDlg:
@@ -107,15 +119,17 @@ def main() -> int:
     pump(200)
     win.canvas.select([win.model.pages[0].uid])
 
-    target = os.path.join(TMP, "提取一页.pdf").replace("\\", "/")
-    mw.QFileDialog = _FakeSaveDialog
-    _FakeSaveDialog.payload = target
+    target = os.path.join(TMP, "提取一页.pdf")
+    mw.ExtractDialog = _FakeExtractDialog
+    _FakeExtractDialog.payload = target.replace("\\", "/")
     win.extract_selected()
     pump(200)
-    check("文件确实落在目标位置", os.path.isfile(native_path(target)), native_path(target))
-    last_dir = str(settings.get("last_dir") or "")
-    check("last_dir 里没有正斜杠", "/" not in last_dir, last_dir)
-    check("last_dir 等于目录的反斜杠形式", last_dir == TMP, f"{last_dir} vs {TMP}")
+    check("传给提取对话框的默认桌面目录没有正斜杠",
+          "/" not in _FakeExtractDialog.seen_default and ":" in _FakeExtractDialog.seen_default,
+          _FakeExtractDialog.seen_default)
+    check("文件确实落在目标位置（反斜杠路径）", os.path.isfile(target), target)
+    check("提取默认位置在桌面，不改写 last_dir",
+          not settings.get("last_dir"), str(settings.get("last_dir")))
 
     print("\n[4. 另存为：路径同样为反斜杠]")
     save_target = os.path.join(TMP, "合并结果.pdf")

@@ -11,11 +11,11 @@ from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QIntValidator, QPainter, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
-                               QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+                               QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QMessageBox, QPushButton, QRadioButton, QScrollArea,
+                               QSpinBox, QVBoxLayout, QWidget)
 
 from . import paths, pdfcore
 from .paths import native_path
@@ -1336,4 +1336,350 @@ class JpegExportDialog(FitDialog):
                 edit.setFocus()
                 edit.selectAll()
             return
+        super().accept()
+
+
+# --------------------------------------------------------------------------- #
+# 现代文件夹选择窗口（V7.6）：Windows IFileOpenDialog + FOS_PICKFOLDERS
+# --------------------------------------------------------------------------- #
+_SIGDN_FILESYSPATH = 0x80058000
+_FOS_NOCHANGEDIR = 0x00000008
+_FOS_PICKFOLDERS = 0x00000020
+_FOS_FORCEFILESYSTEM = 0x00000040
+_FOS_PATHMUSTEXIST = 0x00000800
+_CLSCTX_INPROC_SERVER = 0x1
+_COINIT_APARTMENTTHREADED = 0x2
+
+
+def _com_method(ptr, index: int, restype, *argtypes):
+    """取 COM 接口 vtable 第 index 个方法，返回绑好 this 指针的可调用对象。"""
+    import ctypes
+
+    table = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    proto = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    func = proto(table[index])
+    return lambda *args: func(ptr, *args)
+
+
+def pick_folder_modern(parent, title: str, start_dir: str = "") -> str:
+    """现代文件夹选择窗口：Windows 走 IFileOpenDialog + FOS_PICKFOLDERS（COM）。
+
+    不使用传统 FolderBrowserDialog，也不用 Qt 自带的目录对话框。
+    返回选中的目录（原生分隔符）；用户取消或失败返回空串。非 Windows 退回 Qt 目录选择。
+    """
+    if sys.platform != "win32":
+        chosen = QFileDialog.getExistingDirectory(parent, title, start_dir,
+                                                  QFileDialog.Option.ShowDirsOnly)
+        return native_path(chosen) if chosen else ""
+    import ctypes
+    from ctypes import wintypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    def _guid(d1: int, d2: int, d3: int, tail: tuple[int, ...]) -> _GUID:
+        g = _GUID()
+        g.Data1, g.Data2, g.Data3 = d1, d2, d3
+        for i, byte in enumerate(tail):
+            g.Data4[i] = byte
+        return g
+
+    clsid_file_open = _guid(0xDC1C5A9C, 0xE88A, 0x4DDE,
+                            (0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7))
+    iid_file_open = _guid(0xD57C7288, 0xD4AD, 0x4768,
+                          (0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60))
+    iid_shell_item = _guid(0x43826D1E, 0xE718, 0x42EE,
+                           (0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE))
+    HRESULT = ctypes.c_long
+
+    ole32 = ctypes.WinDLL("ole32")
+    shell32 = ctypes.WinDLL("shell32")
+    co_init = ole32.CoInitializeEx
+    co_init.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    co_init.restype = HRESULT
+    co_uninit = ole32.CoUninitialize
+    co_uninit.argtypes = []
+    co_uninit.restype = None
+    co_create = ole32.CoCreateInstance
+    co_create.argtypes = [ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
+                          ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+    co_create.restype = HRESULT
+    shell_create = shell32.SHCreateItemFromParsingName
+    shell_create.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(_GUID),
+                             ctypes.POINTER(ctypes.c_void_p)]
+    shell_create.restype = HRESULT
+    task_free = ole32.CoTaskMemFree
+    task_free.argtypes = [ctypes.c_void_p]
+    task_free.restype = None
+
+    init_hr = co_init(None, _COINIT_APARTMENTTHREADED)
+    need_uninit = init_hr == 0     # S_OK：本次完成初始化，退出时要配对 CoUninitialize
+    dialog = ctypes.c_void_p()
+    start_item = ctypes.c_void_p()
+    result = ""
+    try:
+        hr = co_create(ctypes.byref(clsid_file_open), None, _CLSCTX_INPROC_SERVER,
+                       ctypes.byref(iid_file_open), ctypes.byref(dialog))
+        if hr < 0 or not dialog.value:
+            return ""
+        get_options = _com_method(dialog, 10, HRESULT, ctypes.POINTER(wintypes.DWORD))
+        set_options = _com_method(dialog, 9, HRESULT, wintypes.DWORD)
+        options = wintypes.DWORD()
+        if get_options(ctypes.byref(options)) >= 0:
+            set_options(options.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM
+                        | _FOS_PATHMUSTEXIST | _FOS_NOCHANGEDIR)
+        set_title = _com_method(dialog, 17, HRESULT, wintypes.LPCWSTR)
+        set_title(title or "选择文件夹")
+        set_ok_label = _com_method(dialog, 18, HRESULT, wintypes.LPCWSTR)
+        set_ok_label("选择此文件夹")
+        if start_dir and os.path.isdir(start_dir):
+            if shell_create(start_dir, None, ctypes.byref(iid_shell_item),
+                            ctypes.byref(start_item)) >= 0 and start_item.value:
+                set_folder = _com_method(dialog, 12, HRESULT, ctypes.c_void_p)
+                set_folder(start_item)
+        hwnd = 0
+        if parent is not None:
+            try:
+                handle = parent.windowHandle()
+                if handle is not None:
+                    hwnd = int(handle.winId())
+            except Exception:  # noqa: BLE001
+                hwnd = 0
+        show = _com_method(dialog, 3, HRESULT, ctypes.c_void_p)
+        if show(hwnd) < 0:      # 取消（ERROR_CANCELLED）或其他失败
+            return ""
+        shell_item = ctypes.c_void_p()
+        get_result = _com_method(dialog, 20, HRESULT, ctypes.POINTER(ctypes.c_void_p))
+        if get_result(ctypes.byref(shell_item)) < 0 or not shell_item.value:
+            return ""
+        try:
+            get_display = _com_method(shell_item, 5, HRESULT, wintypes.DWORD,
+                                      ctypes.POINTER(wintypes.LPWSTR))
+            name = wintypes.LPWSTR()
+            if get_display(_SIGDN_FILESYSPATH, ctypes.byref(name)) >= 0 and name.value:
+                result = native_path(name.value)
+                task_free(ctypes.cast(name, ctypes.c_void_p))
+        finally:
+            _com_method(shell_item, 2, wintypes.ULONG)()      # IShellItem::Release
+        return result
+    finally:
+        if start_item.value:
+            _com_method(start_item, 2, wintypes.ULONG)()       # IShellItem::Release
+        if dialog.value:
+            _com_method(dialog, 2, wintypes.ULONG)()           # IFileOpenDialog::Release
+        if need_uninit:
+            co_uninit()
+
+
+class ExtractDialog(FitDialog):
+    """提取选中页（V7.6）：顶部选模式，下方自动填好提取位置。
+
+    - 单页模式：每页提取为单个文件；默认位置 <桌面>\\<原文件名>-单页提取-YYYYMMddHHmmss（新建目录），
+      目录内每页一个 PDF：<原文件名>_001.pdf（页码按当前文档总页数补零，至少 3 位）；
+    - 整体模式：选中页提取为一整个文件；默认位置 <桌面>\\<原文件名>-提取-YYYYMMddHHmmss.pdf。
+    切换模式时，提取位置自动重置为该模式的桌面默认路径。时间戳在对话框打开时取一次。
+    """
+
+    MODE_SINGLE = "single"
+    MODE_WHOLE = "whole"
+
+    def __init__(self, stem: str, page_numbers, total_pages: int, default_dir: str,
+                 parent=None) -> None:
+        super().__init__(parent)
+        self._stem = stem or "PDF"
+        self._numbers = [int(n) for n in page_numbers] or [1]
+        self._total_pages = max(1, int(total_pages))
+        self._pad = max(3, len(str(self._total_pages)))
+        desktop = native_path(default_dir) if default_dir else ""
+        self._desktop = desktop or native_path(os.path.expanduser("~"))
+        self.stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        self.setWindowTitle("提取选中页")
+        self.setMinimumWidth(640)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        title = QLabel(f"提取选中页（{len(self._numbers)} 页）")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        if len(self._numbers) < self._total_pages:
+            scope_note = QLabel(
+                f"已选中 {len(self._numbers)} 页 / 共 {self._total_pages} 页：只提取选中的页面")
+            scope_note.setObjectName("hint")
+            scope_note.setWordWrap(True)
+            layout.addWidget(scope_note)
+
+        mode_group = QGroupBox("提取模式")
+        mode_layout = QVBoxLayout(mode_group)
+        mode_layout.setSpacing(8)
+        self.radio_single = QRadioButton("单页模式（每页提取为单个文件）")
+        self.radio_whole = QRadioButton("整体模式（选中页提取为一整个文件）")
+        self.mode_buttons = QButtonGroup(self)
+        self.mode_buttons.setExclusive(True)
+        self.mode_buttons.addButton(self.radio_single)
+        self.mode_buttons.addButton(self.radio_whole)
+        self.radio_single.setChecked(True)
+        mode_layout.addWidget(self.radio_single)
+        mode_layout.addWidget(self.radio_whole)
+        layout.addWidget(mode_group)
+
+        loc_group = QGroupBox("提取位置")
+        loc_layout = QVBoxLayout(loc_group)
+        loc_layout.setSpacing(8)
+        loc_row = QHBoxLayout()
+        loc_row.setSpacing(8)
+        self.path_edit = QLineEdit()
+        self.path_edit.setPlaceholderText("提取位置")
+        self.path_edit.textChanged.connect(self._refresh_info)
+        self.browse_btn = QPushButton("浏览…")
+        self.browse_btn.clicked.connect(self._browse)
+        loc_row.addWidget(self.path_edit, 1)
+        loc_row.addWidget(self.browse_btn)
+        loc_layout.addLayout(loc_row)
+        self.info_label = QLabel("")
+        self.info_label.setObjectName("hint")
+        self.info_label.setWordWrap(True)
+        loc_layout.addWidget(self.info_label)
+        layout.addWidget(loc_group)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("提取")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.radio_single.toggled.connect(self._on_mode_toggled)
+        self.radio_whole.toggled.connect(self._on_mode_toggled)
+        self._apply_mode_default()
+
+    # ------------------------------------------------------------------ #
+    def mode(self) -> str:
+        return self.MODE_WHOLE if self.radio_whole.isChecked() else self.MODE_SINGLE
+
+    def folder_name(self) -> str:
+        """单页模式新建的目录名：<原文件名>-单页提取-YYYYMMddHHmmss。"""
+        return f"{self._stem}-单页提取-{self.stamp}"
+
+    def file_name(self) -> str:
+        """整体模式默认文件名：<原文件名>-提取-YYYYMMddHHmmss.pdf。"""
+        return f"{self._stem}-提取-{self.stamp}.pdf"
+
+    def default_location(self, mode: str) -> str:
+        name = self.folder_name() if mode == self.MODE_SINGLE else self.file_name()
+        return native_path(os.path.join(self._desktop, name))
+
+    def page_file_name(self, number: int) -> str:
+        """单页模式某一页（按当前文档页码）的文件名：<原文件名>_001.pdf。"""
+        return f"{self._stem}_{int(number):0{self._pad}d}.pdf"
+
+    def target(self) -> str:
+        """最终提取位置（原生分隔符）：单页模式是目录，整体模式是 .pdf 文件。"""
+        text = native_path(self.path_edit.text().strip())
+        if text and self.mode() == self.MODE_WHOLE and not text.lower().endswith(".pdf"):
+            text += ".pdf"
+        return text
+
+    # ------------------------------------------------------------------ #
+    def _on_mode_toggled(self, checked: bool) -> None:
+        # 只有新选中的那个 radio 触发：切换模式后提取位置自动恢复为该模式的桌面默认位置
+        if checked:
+            self._apply_mode_default()
+
+    def _apply_mode_default(self) -> None:
+        self.path_edit.setText(self.default_location(self.mode()))
+        self._refresh_info()
+
+    def _refresh_info(self, *_args) -> None:
+        count = len(self._numbers)
+        target = self.target()
+        if self.mode() == self.MODE_SINGLE:
+            if count == 1:
+                files = self.page_file_name(self._numbers[0])
+            else:
+                files = f"{self.page_file_name(self._numbers[0])} 等 {count} 个"
+            if target:
+                self.info_label.setText(
+                    f"将新建目录，每页保存为一个独立 PDF：{files}（页码补零 {self._pad} 位）")
+            else:
+                self.info_label.setText("请填写或选择提取目录")
+        else:
+            if target:
+                self.info_label.setText(f"把选中的 {count} 页合并保存为 1 个 PDF 文件")
+            else:
+                self.info_label.setText("请填写或选择提取文件位置")
+
+    def _browse(self) -> None:
+        current = native_path(self.path_edit.text().strip())
+        if self.mode() == self.MODE_SINGLE:
+            # 选一个“放到哪”：在该目录下仍按 <原文件名>-单页提取-时间戳 新建子目录
+            start = current if os.path.isdir(current) else os.path.dirname(current)
+            if not start or not os.path.isdir(start):
+                start = self._desktop if os.path.isdir(self._desktop) else os.path.expanduser("~")
+            chosen = pick_folder_modern(self, "选择提取到哪个目录（将在其中新建提取文件夹）", start)
+            if chosen:
+                self.path_edit.setText(native_path(os.path.join(chosen, self.folder_name())))
+        else:
+            start = current or self.default_location(self.MODE_WHOLE)
+            path, _ = QFileDialog.getSaveFileName(self, "提取为 PDF", native_path(start),
+                                                  "PDF 文件 (*.pdf)")
+            if path:
+                path = native_path(path)
+                if not path.lower().endswith(".pdf"):
+                    path += ".pdf"
+                self.path_edit.setText(path)
+
+    def _focus_path(self) -> None:
+        self.path_edit.setFocus()
+        self.path_edit.selectAll()
+
+    def accept(self) -> None:  # noqa: D102
+        if not self.path_edit.text().strip():
+            QMessageBox.warning(self, "提取位置无效", "请填写提取位置。")
+            self._focus_path()
+            return
+        target = self.target()
+        parent = os.path.dirname(target)
+        if self.mode() == self.MODE_SINGLE:
+            if os.path.exists(target) and not os.path.isdir(target):
+                QMessageBox.warning(self, "提取位置无效",
+                                    f"提取位置已存在同名文件：\n{target}\n请换一个目录名或位置。")
+                self._focus_path()
+                return
+            if not parent or not os.path.isdir(parent):
+                QMessageBox.warning(self, "提取位置无效",
+                                    f"上级目录不存在：\n{parent or target}")
+                self._focus_path()
+                return
+            if os.path.isdir(target) and os.listdir(target):
+                answer = QMessageBox.question(
+                    self, "目录已存在",
+                    f"目录已存在且不为空：\n{target}\n\n继续将把同名 PDF 写入该目录（同名文件会被覆盖），"
+                    "是否继续？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    self._focus_path()
+                    return
+        else:
+            if os.path.isdir(target):
+                QMessageBox.warning(self, "提取位置无效",
+                                    f"提取位置是一个目录，请填写 .pdf 文件路径：\n{target}")
+                self._focus_path()
+                return
+            if not parent or not os.path.isdir(parent):
+                QMessageBox.warning(self, "提取位置无效",
+                                    f"目标目录不存在：\n{parent or target}")
+                self._focus_path()
+                return
+            if os.path.exists(target):
+                answer = QMessageBox.question(
+                    self, "文件已存在",
+                    f"文件已存在：\n{target}\n\n是否覆盖？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    self._focus_path()
+                    return
+        self.path_edit.setText(target)
         super().accept()

@@ -304,6 +304,17 @@ def run(report_path: str) -> int:
         except Exception as exc:  # noqa: BLE001
             check("水印：斜向铺满矢量文字叠加成功", False, repr(exc))
 
+        # ---- V7.6：提取对话框（单页 / 整体两种模式）已随 dialogs 打包 ----
+        try:
+            from . import dialogs as _dialogs_v76
+            check("提取对话框已打包（ExtractDialog / 现代文件夹选择器）",
+                  hasattr(_dialogs_v76, "ExtractDialog")
+                  and hasattr(_dialogs_v76, "pick_folder_modern")
+                  and hasattr(_dialogs_v76.ExtractDialog, "MODE_SINGLE")
+                  and hasattr(_dialogs_v76.ExtractDialog, "MODE_WHOLE"))
+        except Exception as exc:  # noqa: BLE001
+            check("提取对话框已打包（ExtractDialog / 现代文件夹选择器）", False, repr(exc))
+
         pdfcore.close_quietly(doc)
         lines.append(f"耗时 {time.time() - started:.2f}s")
     except Exception:  # noqa: BLE001
