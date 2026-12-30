@@ -281,6 +281,28 @@ def run(report_path: str) -> int:
         except Exception as exc:  # noqa: BLE001
             check("懒加载界面模块已打包（dialogs / printpreview）", False, repr(exc))
 
+        # ---- V7.3：水印模块懒加载打包 + 透明矢量水印叠加 ----
+        try:
+            from . import watermarks as _watermarks
+            check("懒加载水印模块已打包（watermarks）",
+                  hasattr(_watermarks, "WatermarkDialog")
+                  and hasattr(_watermarks, "WatermarkConfig")
+                  and _watermarks.WATERMARK_DEFAULT_COLOR == "#808080")
+        except Exception as exc:  # noqa: BLE001
+            check("懒加载水印模块已打包（watermarks）", False, repr(exc))
+        try:
+            wdoc = pdfcore.open_document(plain)
+            wpages, wtiles = pdfcore.apply_watermark_pages(wdoc, [0], {
+                "text": "内部资料", "color": "#808080", "opacity": 0.25,
+                "angle": -45.0, "density": 50, "size": 36, "bold": True,
+            })
+            check("水印：斜向铺满矢量文字叠加成功",
+                  wpages == 1 and wtiles >= 4 and "内部资料" in wdoc[0].get_text(),
+                  f"pages={wpages} tiles={wtiles}")
+            pdfcore.close_quietly(wdoc)
+        except Exception as exc:  # noqa: BLE001
+            check("水印：斜向铺满矢量文字叠加成功", False, repr(exc))
+
         pdfcore.close_quietly(doc)
         lines.append(f"耗时 {time.time() - started:.2f}s")
     except Exception:  # noqa: BLE001

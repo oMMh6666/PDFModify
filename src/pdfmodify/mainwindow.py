@@ -37,6 +37,8 @@ _LAZY_ATTRS: dict[str, str] = {
     "JpegExportDialog": "dialogs", "NupDialog": "dialogs", "PasswordDialog": "dialogs",
     "SaveDialog": "dialogs", "SignatureDialog": "dialogs", "SplitDialog": "dialogs",
     "signature_preview_pixmap": "dialogs",
+    # V7.3：水印设置对话框及其参数/预览全部懒加载——不点「水印」不导入 watermarks
+    "WatermarkDialog": "watermarks",
     "PrintError": "printpreview", "PrintPreviewDialog": "printpreview", "print_refs": "printpreview",
 }
 
@@ -802,6 +804,11 @@ class MainWindow(QMainWindow):
         self.act_annot.setToolTip("标注（工具栏或 编辑 菜单进入）：矩形/椭圆/箭头/文本浮在页面之上，不改原 PDF 内容")
         self.act_annot.toggled.connect(self._set_annot_mode)
 
+        # V7.3：文字水印（工具栏紧跟「标注」且同一栏）——点击弹出水印设置对话框
+        self.act_watermark = QAction("水印", self)
+        self.act_watermark.setToolTip("水印（工具栏或 编辑 菜单）：设置文字水印的文本/颜色/透明度/倾斜角度/密度，确认后铺满页面；可 Ctrl+Z 撤销")
+        self.act_watermark.triggered.connect(self._open_watermark_dialog)
+
         # V6.5：裁剪页面（工具栏「拆页」后）——Word 式裁剪框，应用后只保留框内区域
         self.act_crop = QAction("裁剪页面", self)
         self.act_crop.setCheckable(True)
@@ -856,7 +863,8 @@ class MainWindow(QMainWindow):
         self.addActions([self.act_open, self.act_save, self.act_print, self.act_extract, self.act_nup,
                          self.act_close_doc,
                          self.act_rot_left, self.act_rot_right, self.act_delete,
-                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_annot, self.act_crop, self.act_find,
+                         self.act_undo, self.act_redo, self.act_form, self.act_redact, self.act_annot,
+                         self.act_watermark, self.act_crop, self.act_find,
                          self.act_close_search, self.act_refresh])
 
         for act, name in ((self.act_open, "open"), (self.act_save, "save"),
@@ -866,6 +874,7 @@ class MainWindow(QMainWindow):
                           (self.act_split, "split"),
                           (self.act_extract, "extract"), (self.act_form, "form"),
                           (self.act_redact, "redact"), (self.act_annot, "annot"),
+                          (self.act_watermark, "watermark"),
                           (self.act_crop, "crop"),
                           (self.act_signature, "sign"),
                           (self.act_find, "find"),
@@ -892,6 +901,7 @@ class MainWindow(QMainWindow):
             self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
             self.act_annot: "标注：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
+            self.act_watermark: "水印：弹出设置对话框（文字/颜色/透明度/倾斜角度/密度），确认后铺满页面；可 Ctrl+Z 撤销",
             self.act_crop: "裁剪页面：拖动四角/四边调整保留范围，框外区域会被裁掉；点「应用裁剪」才写入，可 Ctrl+Z 撤销",
             self.act_signature: "签名：把签名图片居中放到当前页面；唯一签名直接置入，多个签名弹出缩略图下拉框；未设置时请到「编辑」最下方「设置签名...」添加",
             self.act_set_signature: "设置签名：添加/管理多张带透明通道的 PNG（保存在程序目录 signature 文件夹），之后在浏览页面右键菜单最下方「签名」选择置入",
@@ -919,7 +929,8 @@ class MainWindow(QMainWindow):
         ("act_open", "打开"), ("act_save", "保存"), ("act_print", "打印"),
         ("act_find", "查找"), ("act_delete", "删页"), ("act_extract", "提取"),
         ("act_nup", "拼版"), ("act_split", "拆页"), ("act_crop", "裁剪"),
-        ("act_form", "填表"), ("act_redact", "涂黑"), ("act_annot", "标注"), ("act_signature", "签名"),
+        ("act_form", "填表"), ("act_redact", "涂黑"), ("act_annot", "标注"),
+        ("act_watermark", "水印"), ("act_signature", "签名"),
         ("act_rot_left", "左转"), ("act_rot_right", "右转"),
         ("act_fit_page", "适合"),
     )
@@ -952,11 +963,12 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_nup)
         bar.addAction(self.act_split)
         bar.addAction(self.act_crop)
-        # 填表 / 涂黑 / 标注 同一栏
+        # 填表 / 涂黑 / 标注 / 水印 同一栏
         bar.addSeparator()
         bar.addAction(self.act_form)
         bar.addAction(self.act_redact)
         bar.addAction(self.act_annot)
+        bar.addAction(self.act_watermark)
         bar.addSeparator()
         # 单独一栏：签名（功能与浏览页面右键「签名」一致，置入当前页居中）
         bar.addAction(self.act_signature)
@@ -1148,6 +1160,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.act_form)
         edit_menu.addAction(self.act_redact)
         edit_menu.addAction(self.act_annot)
+        edit_menu.addAction(self.act_watermark)
         edit_menu.addAction(self.act_crop)
         edit_menu.addSeparator()
         edit_menu.addAction(self.act_find)
@@ -1215,6 +1228,26 @@ class MainWindow(QMainWindow):
                 return ("还有未应用的标注。\n"
                         "请先点标注条上的「应用标注」或「清除标注」，再置入签名。")
             return ""
+        if target == "watermark":
+            if canvas.mode == "crop":
+                return ("裁剪还没有完成。\n"
+                        "请先点裁剪条上的「应用裁剪」（或退出裁剪），再添加水印。")
+            if canvas.mode == "form":
+                return ("正在填写表单。\n"
+                        "请先点表单条上的「应用填写」或退出填写，再添加水印。")
+            if canvas.mode == "redact":
+                return ("正在标记密文(涂黑)。\n"
+                        "请先应用涂黑或退出涂黑，再添加水印。")
+            if canvas.mode == "annot":
+                return ("正在标注。\n"
+                        "请先退出标注（有未应用的标注先应用或清除），再添加水印。")
+            if canvas.annotation_count() > 0:
+                return ("还有未应用的标注。\n"
+                        "请先点标注条上的「应用标注」或「清除标注」，再添加水印。")
+            if canvas.signature_count() > 0:
+                return ("还有未应用的签名。\n"
+                        "请先点签名条上的「应用签名」或「清除签名」，再添加水印。")
+            return ""
         return ""
 
     def _block_tool(self, target: str) -> bool:
@@ -1242,6 +1275,7 @@ class MainWindow(QMainWindow):
                 "annot": self.act_annot.toolTip(),
                 "crop": self.act_crop.toolTip(),
                 "signature": self.act_signature.toolTip(),
+                "watermark": self.act_watermark.toolTip(),
             }
         tip = self._tool_tip_defaults
         canvas = self.canvas
@@ -1258,12 +1292,18 @@ class MainWindow(QMainWindow):
         sig_ok = (has_pages and mode == "browse" and bool(canvas.signature_paths)
                   and not annot_pending and not sig_pending)
         sig_msg = self._tool_conflict_message("signature") if has_pages else ""
+        # 水印是直接写入页面的操作：只在浏览模式、没有未应用标注/签名时可用
+        wm_ok = (has_pages and mode == "browse"
+                 and not annot_pending and not sig_pending)
+        wm_msg = self._tool_conflict_message("watermark") if has_pages else ""
         self.act_annot.setEnabled(annot_ok)
         self.act_crop.setEnabled(crop_ok)
         self.act_signature.setEnabled(sig_ok)
+        self.act_watermark.setEnabled(wm_ok)
         self.act_annot.setToolTip(annot_msg.replace("\n", " ") if annot_msg and not annot_ok else tip["annot"])
         self.act_crop.setToolTip(crop_msg.replace("\n", " ") if crop_msg and not crop_ok else tip["crop"])
         self.act_signature.setToolTip(sig_msg.replace("\n", " ") if sig_msg and not sig_ok else tip["signature"])
+        self.act_watermark.setToolTip(wm_msg.replace("\n", " ") if wm_msg and not wm_ok else tip["watermark"])
 
     def _refresh_actions(self) -> None:
         has_pages = bool(self.model.pages)
@@ -1982,6 +2022,44 @@ class MainWindow(QMainWindow):
             return
         self.canvas.clear_annotations()
         self._flash("已清除未应用的标注")
+        self._refresh_actions()
+
+    def _open_watermark_dialog(self) -> None:
+        """工具栏/编辑菜单「水印」（V7.3）：弹出设置对话框，确认后把文字水印铺到页面。
+
+        对话框模块（watermarks.py）及水印参数/预览都在这里第一次用到时才懒加载。
+        """
+        if not self.model.pages:
+            return
+        if self._block_tool("watermark"):
+            return
+        ref = self.canvas.current_ref() or self.model.pages[0]
+        page_w, page_h = self.model.page_size(ref)
+        selected = len(self.canvas.selection)
+        dialog = _lazy_attr("WatermarkDialog")(
+            self, self.settings, (page_w, page_h), selected, len(self.model.pages))
+        if dialog.exec() != QDialog.Accepted:
+            return
+        cfg = dialog.config()
+        scope = dialog.scope()
+        if scope == "selected" and self.canvas.selection:
+            refs = [r for r in self.model.pages if r.uid in self.canvas.selection]
+        else:
+            refs = list(self.model.pages)
+        if not refs:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            pages, _tiles = self.model.apply_watermarks(refs, cfg.to_spec())
+        except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._show_error("添加水印失败", exc)
+            return
+        QApplication.restoreOverrideCursor()
+        if pages:
+            self._flash(f"已为 {pages} 页添加水印（叠加在原内容上方，Ctrl+Z 可撤销）")
+        else:
+            self._flash("水印没有应用成功：请检查水印文字是否为空")
         self._refresh_actions()
 
     def _commit_pending_annotations(self) -> bool:

@@ -152,9 +152,9 @@ def main() -> None:
         check("「设置签名...」上方有分隔线", bool(acts[-2].isSeparator()))
     toolbar_actions = [a for a in win.toolbar.actions() if not a.isSeparator()]
     sig_btn = win.toolbar.widgetForAction(win.act_signature)
-    check("工具栏在标注后新增单独「签名」按钮（有图标、文字在下）",
+    check("工具栏在标注/水印后新增单独「签名」按钮（有图标、文字在下）",
           win.act_signature in toolbar_actions
-          and toolbar_actions.index(win.act_signature) == toolbar_actions.index(win.act_annot) + 1
+          and toolbar_actions.index(win.act_signature) == toolbar_actions.index(win.act_annot) + 2
           and sig_btn is not None and sig_btn.text() == "签名" and not win.act_signature.icon().isNull()
           and sig_btn.toolButtonStyle() == Qt.ToolButtonTextUnderIcon,
           f"text={sig_btn.text() if sig_btn is not None else None}")

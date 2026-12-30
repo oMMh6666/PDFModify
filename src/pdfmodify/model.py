@@ -344,6 +344,58 @@ class Model(QObject):
         self.bump(ref.doc_id, ref.page_no)
         return count
 
+    def apply_watermarks(self, refs: Iterable[PageRef], spec: dict) -> tuple[int, int]:
+        """把文字水印叠加到指定页最上方（不改原内容），整步可撤销。
+
+        同一源文档只做一次整份快照，多页/多文档一次应用记一步撤销；
+        返回 (成功页数, 水印块数)。
+        """
+        grouped: dict[int, list[int]] = {}
+        for ref in refs:
+            grouped.setdefault(ref.doc_id, [])
+            if int(ref.page_no) not in grouped[ref.doc_id]:
+                grouped[ref.doc_id].append(int(ref.page_no))
+        if not grouped:
+            return 0, 0
+
+        branches: list[tuple[int, tuple[int, ...], str]] = []
+        touched: list[tuple[int, list[int]]] = []
+        total_pages = 0
+        total_tiles = 0
+        for doc_id, page_nos in grouped.items():
+            info = self._docs.get(doc_id)
+            if info is None:
+                continue
+            ordered = sorted(set(page_nos))
+            snap = self.snapshot_path("watermark")
+            try:
+                pdfcore.snapshot_document(info.doc, snap)
+            except pdfcore.PdfError as exc:
+                _LOG.warning("水印快照失败: %s", exc)
+                snap = ""
+            try:
+                applied_pages, tiles = pdfcore.apply_watermark_pages(info.doc, ordered, spec)
+            except Exception:
+                if branches:
+                    self._push_undo(("docform", branches, "水印"))
+                    self.historyChanged.emit()
+                raise
+            if applied_pages <= 0:
+                continue
+            total_pages += applied_pages
+            total_tiles += tiles
+            if snap:
+                branches.append((doc_id, tuple(ordered), snap))
+            touched.append((doc_id, ordered))
+        if branches:
+            self._push_undo(("docform", branches, "水印"))
+            self.historyChanged.emit()
+        for doc_id, page_nos in touched:
+            self._drop_form_cache(doc_id)
+            for pno in page_nos:
+                self.bump(doc_id, pno)
+        return total_pages, total_tiles
+
     def crop_page(self, ref: PageRef, visual_rect: tuple[float, float, float, float]) -> bool:
         """按页面视觉坐标 (x0, y0, x1, y1) 裁剪一页（设置 CropBox），可撤销。"""
         doc = self.doc_of(ref)

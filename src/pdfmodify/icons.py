@@ -184,6 +184,14 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawLine(QPointF(46, 23), QPointF(29, 40))
         painter.drawLine(QPointF(29, 40), QPointF(20, 44))
 
+    elif name == "watermark":
+        # 水印：页面外框 + 页内多块斜向重复的短水印笔画
+        painter.drawRect(QRectF(12, 10, 40, 44))
+        inner = _pen(color, 4.0)
+        painter.setPen(inner)
+        for x0, y0 in ((18, 31), (31, 27), (20, 45), (33, 41)):
+            painter.drawLine(QPointF(x0, y0), QPointF(x0 + 10, y0 - 10))
+
     elif name == "form":
         # 填写表单：一张表单纸 + 勾选框（已打勾）+ 输入框里的光标
         painter.drawRect(QRectF(12, 9, 40, 46))

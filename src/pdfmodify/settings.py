@@ -83,7 +83,9 @@ class Settings:
                 raw = json.load(handle)
             if isinstance(raw, dict):
                 for key, value in raw.items():
-                    if key in DEFAULTS:
+                    # 保留所有字符串键：水印参数由懒加载的水印对话框模块自行校验/回退默认，
+                    # 启动时不导入它、也不把水印默认值塞进 DEFAULTS（保持启动轻量）。
+                    if isinstance(key, str):
                         self._data[key] = value
         except (OSError, ValueError):
             pass  # 文件缺失/写坏 → 用默认值，绝不打扰用户

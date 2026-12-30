@@ -79,7 +79,7 @@ def main() -> None:
         labels = [bar.widgetForAction(a).text() for a in acts if bar.widgetForAction(a)]
         check("裁剪按钮紧跟拆页，工具栏顺序正确",
               labels == ["打开", "保存", "打印", "查找", "删页", "提取", "拼版", "拆页", "裁剪",
-                         "填表", "涂黑", "标注", "签名", "左转", "右转", "适合"], str(labels))
+                         "填表", "涂黑", "标注", "水印", "签名", "左转", "右转", "适合"], str(labels))
         groups, cur = [], []
         for a in bar.actions():
             if a.isSeparator():
@@ -91,10 +91,10 @@ def main() -> None:
                 cur.append(w.text() if w is not None else a.text())
         if cur:
             groups.append(tuple(cur))
-        check("分组：删页/提取/拼版/拆页/裁剪同栏，填表/涂黑/标注同栏，签名单独一栏",
+        check("分组：删页/提取/拼版/拆页/裁剪同栏，填表/涂黑/标注/水印同栏，签名单独一栏",
               tuple(groups) == (("打开", "保存", "打印"), ("查找",),
                                 ("删页", "提取", "拼版", "拆页", "裁剪"),
-                                ("填表", "涂黑", "标注"), ("签名",),
+                                ("填表", "涂黑", "标注", "水印"), ("签名",),
                                 ("左转", "右转"), ("适合",)), str(groups))
         check("裁剪动作 checkable、有图标、未打开文档时禁用",
               win.act_crop.isCheckable() and not win.act_crop.icon().isNull()

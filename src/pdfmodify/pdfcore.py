@@ -1161,6 +1161,258 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
 
 
 # --------------------------------------------------------------------------- #
+# 文字水印（V7.3）：矢量文字 + 透明度，按倾斜角度/密度铺满整页，叠加在原内容上方
+# --------------------------------------------------------------------------- #
+WATERMARK_FONT_RES = "PMF_WATERMARK"
+_WATERMARK_FONT_BOLD = (
+    r"C:\Windows\Fonts\msyhbd.ttc",   # 微软雅黑 Bold（水印常用）
+    r"C:\Windows\Fonts\msyhbd.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",   # 黑体
+    r"C:\Windows\Fonts\Deng.ttf",     # 等线 Bold
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simsun.ttc",
+)
+_WATERMARK_FONT_REGULAR = (
+    r"C:\Windows\Fonts\msyh.ttc",     # 微软雅黑
+    r"C:\Windows\Fonts\msyh.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\Deng.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+)
+
+
+def watermark_tile_centers(page_w: float, page_h: float, block_w: float, block_h: float,
+                           font_size: float, density: float, angle: float
+                           ) -> list[tuple[float, float]]:
+    """算出整页平铺水印时每一块文字中心的页面视觉坐标 (pt)。
+
+    density 10~100：50 为常规密度，越大越密（行列间距按 50/density 缩放）。
+    angle 为顺时针角度（度，屏幕/PDF 视觉坐标 y 向下）；-45 即常见的左下→右上倾斜。
+    预览（Qt）和写入 PDF（PyMuPDF）共用这一套排版，保证所见即所得。
+    """
+    try:
+        page_w, page_h = float(page_w), float(page_h)
+        block_w, block_h = max(0.0, float(block_w)), max(0.0, float(block_h))
+        font_size = max(1.0, float(font_size))
+        density = max(10.0, min(100.0, float(density)))
+        angle = float(angle)
+    except (TypeError, ValueError):
+        return []
+    if page_w <= 0.5 or page_h <= 0.5 or block_w <= 0.01 or block_h <= 0.01:
+        return []
+
+    k = 50.0 / density
+    step_x = max(block_w + max(block_w * 1.15, font_size * 2.8), font_size * 2.5) * k
+    step_y = max(block_h + max(block_h * 1.8, font_size * 3.0), font_size * 2.0) * k
+    if step_x <= 0.01 or step_y <= 0.01:
+        return []
+
+    rad = math.radians(angle)
+    c, s = math.cos(rad), math.sin(rad)
+    cx0, cy0 = page_w / 2.0, page_h / 2.0
+    us: list[float] = []
+    vs: list[float] = []
+    for x, y in ((0.0, 0.0), (page_w, 0.0), (page_w, page_h), (0.0, page_h)):
+        dx, dy = x - cx0, y - cy0
+        us.append(dx * c + dy * s)
+        vs.append(-dx * s + dy * c)
+    min_u, max_u = min(us), max(us)
+    min_v, max_v = min(vs), max(vs)
+
+    hw, hh = block_w / 2.0, block_h / 2.0
+    centers: list[tuple[float, float]] = []
+    i0 = int(math.floor(min_u / step_x)) - 1
+    i1 = int(math.ceil(max_u / step_x)) + 1
+    j0 = int(math.floor(min_v / step_y)) - 1
+    j1 = int(math.ceil(max_v / step_y)) + 1
+    for j in range(j0, j1 + 1):
+        v = j * step_y
+        for i in range(i0, i1 + 1):
+            u = i * step_x
+            px = cx0 + u * c - v * s
+            py = cy0 + u * s + v * c
+            # 旋转后的文字块外接框与页面有交集才保留，页面外的整块不写入
+            xs: list[float] = []
+            ys: list[float] = []
+            for du, dv in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
+                xs.append(px + du * c - dv * s)
+                ys.append(py + du * s + dv * c)
+            if max(xs) <= 0.0 or min(xs) >= page_w or max(ys) <= 0.0 or min(ys) >= page_h:
+                continue
+            centers.append((px, py))
+    return centers
+
+
+def _prepare_watermark_font(text: str, bold: bool) -> tuple[str, "fitz.Font", str]:
+    """给水印文字准备一套带中文字形的字体子集。
+
+    返回 (fontfile, measure_font, tmp_path)：fontfile 为空表示退回 PyMuPDF 内置 china-s；
+    tmp_path 非空时需要调用方在用完后删除。
+    """
+    candidates = _WATERMARK_FONT_BOLD if bold else _WATERMARK_FONT_REGULAR
+    src = ""
+    for path in candidates:
+        if os.path.isfile(path):
+            src = path
+            break
+    if src and text:
+        unicodes = {ord(ch) for ch in text if ord(ch) >= 32}
+        tmp_path = os.path.join(
+            paths.cache_dir(), f"wmfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+        if _subset_font_file(src, unicodes, tmp_path):
+            try:
+                font = fitz.Font(fontfile=tmp_path)
+                return tmp_path, font, tmp_path
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("水印字体加载失败 %s: %s", tmp_path, exc)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    try:
+        font = fitz.Font("cjk")
+    except Exception:  # noqa: BLE001
+        font = fitz.Font("helv")
+    return "", font, ""
+
+
+def _stamp_overlay_page(doc: fitz.Document, page_no: int, page_rect: "fitz.Rect",
+                        overlay: fitz.Document) -> None:
+    """把同尺寸透明叠加页贴到目标页最上方（兼容 /Rotate 与已被裁剪的 CropBox）。"""
+    page = doc.load_page(page_no)
+    saved_crop = _normalized(fitz.Rect(page.cropbox)) if _page_is_cropped(page) else None
+    try:
+        if saved_crop is not None:
+            full_visual = _visual_rect_to_full_visual(page, page_rect)
+            page.set_cropbox(page.mediabox)
+            page = doc.load_page(page_no)
+            target_rect = _rect_mul(full_visual, page.derotation_matrix)
+        else:
+            target_rect = _rect_mul(page_rect, page.derotation_matrix)
+        target_rect.normalize()
+        page.show_pdf_page(target_rect, overlay, 0, overlay=True,
+                           keep_proportion=False, rotate=int(page.rotation) % 360)
+    finally:
+        if saved_crop is not None:
+            try:
+                restore = doc.load_page(page_no)
+                restore.set_cropbox(saved_crop)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("叠加水印后恢复 CropBox 失败 page=%s: %s", page_no, exc)
+
+
+def apply_watermark_pages(doc: fitz.Document, page_nos: Sequence[int], spec: dict
+                          ) -> tuple[int, int]:
+    """把文字水印叠加到若干页最上方（不改原内容），返回 (成功页数, 水印块数)。
+
+    spec: {"text": 多行文本, "color": "#808080", "opacity": 0~1,
+           "angle": 顺时针角度（默认 -45）, "size": 字号 pt, "density": 10~100,
+           "bold": 是否粗体}
+    透明度用 ExtGState(/ca) 写进叠加页，原 PDF 的文字/图片/表单控件全部保留，
+    之后可整步撤销。字体按实际用到的字裁成小子集嵌入，中文在其它阅读器也正常显示。
+    """
+    if not doc_is_open(doc) or not page_nos:
+        return 0, 0
+    raw_text = str(spec.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in raw_text.split("\n") if line.strip()]
+    if not lines:
+        return 0, 0
+    text = "\n".join(lines)
+    color = _parse_hex_color(spec.get("color"), fallback=(0.502, 0.502, 0.502))
+    try:
+        opacity = float(spec.get("opacity", 0.25))
+    except (TypeError, ValueError):
+        opacity = 0.25
+    if opacity > 1.0:
+        opacity = opacity / 100.0
+    opacity = max(0.01, min(1.0, opacity))
+    try:
+        angle = float(spec.get("angle", -45.0))
+    except (TypeError, ValueError):
+        angle = -45.0
+    try:
+        size = float(spec.get("size", 36.0))
+    except (TypeError, ValueError):
+        size = 36.0
+    size = max(6.0, min(300.0, size))
+    try:
+        density = float(spec.get("density", 50.0))
+    except (TypeError, ValueError):
+        density = 50.0
+    bold = bool(spec.get("bold", True))
+
+    font_file, measure_font, tmp_font = _prepare_watermark_font(text, bold)
+    line_h = size * 1.25
+    block_h = line_h * len(lines)
+    try:
+        line_ws: list[float] = []
+        for line in lines:
+            try:
+                w = float(measure_font.text_length(line, fontsize=size))
+            except Exception:  # noqa: BLE001
+                w = len(line) * size
+            line_ws.append(max(w, size * 0.5))
+        block_w = max(line_ws)
+
+        rad = math.radians(angle)
+        c, s = math.cos(rad), math.sin(rad)
+        rotated = abs(angle) >= 0.01
+
+        pages_done = 0
+        tiles_done = 0
+        for page_no in page_nos:
+            try:
+                pno = int(page_no)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= pno < doc.page_count):
+                continue
+            page = doc.load_page(pno)
+            page_rect = fitz.Rect(page.rect)
+            if page_rect.width <= 0.5 or page_rect.height <= 0.5:
+                continue
+            centers = watermark_tile_centers(page_rect.width, page_rect.height, block_w,
+                                             block_h, size, density, angle)
+            if not centers:
+                continue
+            overlay = fitz.open()
+            try:
+                op = overlay.new_page(width=page_rect.width, height=page_rect.height)
+                for cx, cy in centers:
+                    morph = None
+                    if rotated:
+                        morph = (fitz.Point(cx, cy), fitz.Matrix(c, -s, s, c, 0, 0))
+                    for index, line in enumerate(lines):
+                        line_top = cy - block_h / 2.0 + index * line_h
+                        baseline = line_top + (line_h - size) / 2.0 + size * 0.88
+                        kwargs: dict = {"fontsize": size, "color": color, "fill_opacity": opacity}
+                        if font_file:
+                            kwargs.update(fontname=WATERMARK_FONT_RES, fontfile=font_file)
+                        else:
+                            kwargs.update(fontname="china-s")
+                        if morph is not None:
+                            kwargs["morph"] = morph
+                        try:
+                            op.insert_text((cx - line_ws[index] / 2.0, baseline), line, **kwargs)
+                        except Exception as exc:  # noqa: BLE001
+                            _LOG.warning("跳过无法绘制的水印文字 %r: %s", line, exc)
+                _stamp_overlay_page(doc, pno, page_rect, overlay)
+                pages_done += 1
+                tiles_done += len(centers)
+            finally:
+                close_quietly(overlay)
+        return pages_done, tiles_done
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"叠加水印失败：{exc}") from exc
+    finally:
+        if tmp_font:
+            try:
+                os.remove(tmp_font)
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------- #
 # 表单（AcroForm）：读取 + 填写 + 用嵌入中文字体生成外观流（V5）
 # --------------------------------------------------------------------------- #
 # 实测结论（别改）：

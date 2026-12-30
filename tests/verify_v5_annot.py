@@ -214,9 +214,9 @@ def ui_tests() -> None:
             cur.append(b.text() if b is not None else a.text())
     if cur:
         groups.append(tuple(cur))
-    check("分组：删页/提取/拼版/拆页/裁剪 一栏；填表/涂黑/标注 同一栏；签名单独一栏",
+    check("分组：删页/提取/拼版/拆页/裁剪 一栏；填表/涂黑/标注/水印 同一栏；签名单独一栏",
           ("删页", "提取", "拼版", "拆页", "裁剪") in groups
-          and ("填表", "涂黑", "标注") in groups and ("签名",) in groups, str(groups))
+          and ("填表", "涂黑", "标注", "水印") in groups and ("签名",) in groups, str(groups))
     check("act_annot 存在、checkable、有图标，未打开文档时禁用",
           win.act_annot.isCheckable() and not win.act_annot.icon().isNull() and not win.act_annot.isEnabled())
     edit_texts = []
