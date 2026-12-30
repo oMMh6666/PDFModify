@@ -35,14 +35,7 @@ class DocInfo:
     doc: fitz.Document
     path: str
     name: str
-
-
-@dataclass
-class WatermarkSource:
-    """水印后台任务的一份源文档：页号列表 + 整份快照（同时作为撤销快照与工作副本）。"""
-    doc_id: int
-    page_nos: tuple[int, ...]
-    snapshot_path: str
+    kind: str = "pdf"       # "pdf" 普通 PDF；"image" 拖入图片生成的内存单/多页文档（V7.7）
 
 
 class PageRef:
@@ -188,11 +181,22 @@ class Model(QObject):
         refs = [PageRef(doc_id, i) for i in range(doc.page_count)]
         return info, refs
 
+    def open_image(self, path: str) -> tuple[DocInfo, list[PageRef]]:
+        """把拖入的图片转成内存 PDF 页面并登记（kind="image"）。"""
+        doc = pdfcore.open_image_document(path)
+        doc_id = self._next_doc_id
+        self._next_doc_id += 1
+        info = DocInfo(doc_id=doc_id, doc=doc, path=os.path.abspath(path),
+                       name=os.path.basename(path), kind="image")
+        self._docs[doc_id] = info
+        refs = [PageRef(doc_id, i) for i in range(doc.page_count)]
+        return info, refs
+
     def add_generated_document(self, doc: fitz.Document, name: str) -> list[PageRef]:
         """登记一个内存中生成的文档（拼版结果）。"""
         doc_id = self._next_doc_id
         self._next_doc_id += 1
-        self._docs[doc_id] = DocInfo(doc_id=doc_id, doc=doc, path="", name=name)
+        self._docs[doc_id] = DocInfo(doc_id=doc_id, doc=doc, path="", name=name, kind="pdf")
         return [PageRef(doc_id, i) for i in range(doc.page_count)]
 
     # ------------------------------------------------------------------ #
@@ -369,11 +373,11 @@ class Model(QObject):
         self.bump(ref.doc_id, ref.page_no)
         return count
 
-    def prepare_watermark_sources(self, refs: Iterable[PageRef]) -> list[WatermarkSource]:
-        """为水印后台任务准备每份源文档的整份快照（同时用于撤销和工作副本）。
+    def apply_watermarks(self, refs: Iterable[PageRef], spec: dict) -> tuple[int, int]:
+        """把文字水印叠加到指定页最上方（不改原内容），同步一次性完成，整步可撤销。
 
-        必须在主线程调用（此时后台线程还没开始读写 PDF）。任一份快照失败就清理已写的
-        快照并抛出 PdfError，原文档不受影响。
+        同一源文档只做一次整份快照，多页/多文档一次应用记一步撤销；任一份快照失败或
+        任一页写水印失败时恢复原文档并清理快照，不留下半应用状态；返回 (成功页数, 水印块数)。
         """
         grouped: dict[int, list[int]] = {}
         for ref in refs:
@@ -384,7 +388,10 @@ class Model(QObject):
                 continue
             if pno not in grouped[ref.doc_id]:
                 grouped[ref.doc_id].append(pno)
-        sources: list[WatermarkSource] = []
+        if not grouped:
+            return 0, 0
+
+        entries: list[tuple[int, tuple[int, ...], str]] = []
         made: list[str] = []
         try:
             for doc_id, page_nos in grouped.items():
@@ -397,8 +404,7 @@ class Model(QObject):
                 snap = self.snapshot_path("watermark")
                 pdfcore.snapshot_document(info.doc, snap)
                 made.append(snap)
-                sources.append(WatermarkSource(doc_id, ordered, snap))
-            return sources
+                entries.append((doc_id, ordered, snap))
         except Exception as exc:
             for path in made:
                 try:
@@ -408,104 +414,63 @@ class Model(QObject):
             if isinstance(exc, pdfcore.PdfError):
                 raise
             raise pdfcore.PdfError(f"水印快照失败：{exc}") from exc
-
-    def commit_watermarks(self, completed: Iterable[tuple[int, tuple[int, ...], object, str]]
-                          ) -> int:
-        """后台水印任务完成后在主线程一次性接管新文档并记一步撤销。
-
-        completed: [(doc_id, 已加水印页号, 新文档对象, 撤销快照路径), ...]
-        返回实际应用水印的页数。
-        """
-        branches: list[tuple[int, tuple[int, ...], str]] = []
-        changes: list[tuple[int, int]] = []
-        applied_total = 0
-        for doc_id, pages, new_doc, snap_path in completed:
-            info = self._docs.get(doc_id)
-            if info is None or new_doc is None:
-                pdfcore.close_quietly(new_doc)
-                if snap_path:
-                    try:
-                        os.remove(snap_path)
-                    except OSError:
-                        pass
-                continue
-            ordered = tuple(int(p) for p in pages)
-            if not ordered:
-                pdfcore.close_quietly(new_doc)
-                if snap_path:
-                    try:
-                        os.remove(snap_path)
-                    except OSError:
-                        pass
-                continue
-            old_doc = info.doc
-            info.doc = new_doc
-            pdfcore.close_quietly(old_doc)
-            self._drop_form_cache(doc_id)
-            if snap_path:
-                branches.append((doc_id, ordered, snap_path))
-            changes.extend((doc_id, pno) for pno in ordered)
-            applied_total += len(ordered)
-        if not applied_total:
-            return 0
-        if branches:
-            self._push_undo(("docform", branches, "水印"))
-            self.historyChanged.emit()
-        if changes:
-            self._bump_batch(changes)
-        return applied_total
-
-    def apply_watermarks(self, refs: Iterable[PageRef], spec: dict) -> tuple[int, int]:
-        """把文字水印叠加到指定页最上方（不改原内容），整步可撤销。
-
-        同步版本（测试 / 旧调用方使用）；界面走后台线程逐页处理（prepare_watermark_sources
-        + commit_watermarks）。同一源文档只做一次整份快照，多页/多文档一次应用记一步撤销；
-        返回 (成功页数, 水印块数)。
-        """
-        grouped: dict[int, list[int]] = {}
-        for ref in refs:
-            grouped.setdefault(ref.doc_id, [])
-            if int(ref.page_no) not in grouped[ref.doc_id]:
-                grouped[ref.doc_id].append(int(ref.page_no))
-        if not grouped:
+        if not entries:
             return 0, 0
 
         branches: list[tuple[int, tuple[int, ...], str]] = []
-        touched: list[tuple[int, list[int]]] = []
+        touched: list[tuple[int, int]] = []
         total_pages = 0
         total_tiles = 0
-        for doc_id, page_nos in grouped.items():
-            info = self._docs.get(doc_id)
-            if info is None:
-                continue
-            ordered = sorted(set(page_nos))
-            snap = self.snapshot_path("watermark")
-            try:
-                pdfcore.snapshot_document(info.doc, snap)
-            except pdfcore.PdfError as exc:
-                _LOG.warning("水印快照失败: %s", exc)
-                snap = ""
-            try:
-                applied_pages, tiles = pdfcore.apply_watermark_pages(info.doc, ordered, spec)
-            except Exception:
-                if branches:
-                    self._push_undo(("docform", branches, "水印"))
-                    self.historyChanged.emit()
-                raise
-            if applied_pages <= 0:
-                continue
-            total_pages += applied_pages
-            total_tiles += tiles
-            if snap:
-                branches.append((doc_id, tuple(ordered), snap))
-            touched.append((doc_id, ordered))
+        try:
+            for doc_id, ordered, snap in entries:
+                info = self._docs.get(doc_id)
+                if info is None:
+                    try:
+                        os.remove(snap)
+                    except OSError:
+                        pass
+                    continue
+                applied_pages, tiles = pdfcore.apply_watermark_pages(info.doc, list(ordered), spec)
+                if applied_pages <= 0:
+                    try:
+                        os.remove(snap)
+                    except OSError:
+                        pass
+                    continue
+                total_pages += applied_pages
+                total_tiles += tiles
+                branches.append((doc_id, ordered, snap))
+                touched.extend((doc_id, pno) for pno in ordered)
+        except Exception:
+            # 失败回滚：把本次改动过的文档换回快照，并清理所有工作快照
+            restore_changes: list[tuple[int, int]] = []
+            for doc_id, ordered, snap in entries:
+                info = self._docs.get(doc_id)
+                if info is not None and os.path.isfile(snap):
+                    try:
+                        restored = pdfcore.open_document(snap)
+                        old_doc = info.doc
+                        info.doc = restored
+                        pdfcore.close_quietly(old_doc)
+                        self._drop_form_cache(doc_id)
+                        restore_changes.extend((doc_id, pno) for pno in ordered)
+                    except Exception as restore_exc:  # noqa: BLE001
+                        _LOG.warning("水印失败后恢复文档失败 doc=%s: %s", doc_id, restore_exc)
+                try:
+                    os.remove(snap)
+                except OSError:
+                    pass
+            if restore_changes:
+                self._bump_batch(restore_changes)
+            raise
+
         if branches:
             self._push_undo(("docform", branches, "水印"))
             self.historyChanged.emit()
-        for doc_id, page_nos in touched:
+        for doc_id, _ordered, _snap in branches:
             self._drop_form_cache(doc_id)
-            for pno in page_nos:
-                self.bump(doc_id, pno)
+        if touched:
+            self._bump_batch(touched)
         return total_pages, total_tiles
 
     def crop_page(self, ref: PageRef, visual_rect: tuple[float, float, float, float]) -> bool:

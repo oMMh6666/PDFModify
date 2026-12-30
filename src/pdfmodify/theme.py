@@ -93,6 +93,21 @@ def doc_color(index: int, dark: bool = True) -> QColor:
     return color
 
 
+# V7.7：拖入图片生成的页面统一用同一个颜色，并配合页面图元上的羽化边缘区分。
+IMAGE_SOURCE_HUE = 172  # 青绿色，和 PDF 多文档配色错开且深浅底都清楚
+
+
+def image_source_color(dark: bool = True) -> QColor:
+    """拖入图片页面的统一背面颜色（深浅主题各一档）。"""
+    if dark:
+        sat, light = 0.72, 0.58
+    else:
+        sat, light = 0.62, 0.42
+    color = QColor()
+    color.setHsl(IMAGE_SOURCE_HUE, int(round(sat * 255)), int(round(light * 255)))
+    return color
+
+
 def stylesheet(theme: str) -> str:
     c = colors(theme)
     return f"""

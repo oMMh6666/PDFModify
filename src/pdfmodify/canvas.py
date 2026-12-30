@@ -154,8 +154,6 @@ class Canvas(QGraphicsView):
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(0)
         self._render_timer.timeout.connect(self._render_tick)
-        # V7.4：后台线程处理水印等 PDF 操作期间暂停主线程渲染，避免 PyMuPDF 跨线程同时访问
-        self._render_paused = False
 
         self.model.structureChanged.connect(self.rebuild)
         self.model.contentChanged.connect(self._on_content_changed)
@@ -195,20 +193,29 @@ class Canvas(QGraphicsView):
 
     # ---- 来源配色 ----
     def _sync_source_colors(self) -> None:
-        """按"文档在页面顺序里第一次出现"的顺序排色；只有一个文档时不染色。"""
+        """PDF 文档按首次出现顺序轮换配色；图片页面（V7.7）统一用图片色 + 羽化边。"""
         order: list[int] = []
         seen: set[int] = set()
+        kind_of: dict[int, str] = {}
         for ref in self.model.pages:
             if ref.doc_id not in seen:
                 seen.add(ref.doc_id)
                 order.append(ref.doc_id)
+                info = self.model.info_of(ref)
+                kind_of[ref.doc_id] = str(getattr(info, "kind", "pdf") or "pdf")
         multi = len(order) > 1
-        index_of = {doc_id: i for i, doc_id in enumerate(order)}
+        pdf_order = [doc_id for doc_id in order if kind_of.get(doc_id) != "image"]
+        pdf_index = {doc_id: i for i, doc_id in enumerate(pdf_order)}
         for ref in self.model.pages:
             item = self.items.get(ref.uid)
             if item is None:
                 continue
-            item.set_source_index(index_of[ref.doc_id] if multi else -1)
+            if kind_of.get(ref.doc_id) == "image":
+                item.set_source_index(-1, image=True)
+            elif multi:
+                item.set_source_index(pdf_index.get(ref.doc_id, -1), image=False)
+            else:
+                item.set_source_index(-1, image=False)
 
     def placeholder_bg(self) -> QColor:
         return QColor("#D7DBE0") if self._light else QColor("#3A3D42")
@@ -572,20 +579,7 @@ class Canvas(QGraphicsView):
         self._schedule_render(30)
         self.viewport().update()
 
-    def set_render_paused(self, paused: bool) -> None:
-        """暂停/恢复页面位图渲染（后台线程操作 PDF 期间主线程不碰 PyMuPDF）。"""
-        paused = bool(paused)
-        if paused == self._render_paused:
-            return
-        self._render_paused = paused
-        if paused:
-            self._render_timer.stop()
-        else:
-            self._schedule_render(0)
-
     def _schedule_render(self, delay: int = 0) -> None:
-        if self._render_paused:
-            return
         if delay == 0 or not self._render_timer.isActive():
             self._render_timer.start(max(0, delay))
 
@@ -603,7 +597,7 @@ class Canvas(QGraphicsView):
         return missing
 
     def _render_tick(self) -> None:
-        if self._render_paused or not self.items:
+        if not self.items:
             return
         deadline = time.perf_counter() + 0.012
         before = self._missing_count()
@@ -4218,7 +4212,7 @@ class Canvas(QGraphicsView):
         painter.setFont(font)
         painter.drawText(QRectF(box.left() + 20, box.top() + 100, box.width() - 40, 100),
                          Qt.AlignHCenter | Qt.TextWordWrap,
-                         "Ctrl+O 打开 · 支持一次拖入多个文件\n"
+                         "Ctrl+O 打开 PDF · 支持拖入 PDF 以及 JPG / PNG / BMP / TIFF 图片\n"
                          "Ctrl+滚轮 缩放 · 拖动页面排序\n"
                          "含表单的 PDF 双击页面可直接填写")
 

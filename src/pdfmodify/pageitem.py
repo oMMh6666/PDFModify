@@ -585,6 +585,65 @@ class SignatureItem(QGraphicsObject):
         painter.restore()
 
 
+class SourceBackdropItem(QGraphicsItem):
+    """页面背后的来源色衬底（V7.7）：PDF 页画实色细边，图片页画统一色羽化柔边。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._page_rect = QRectF()
+        self._outer = QRectF()
+        self._color = QColor(0, 0, 0, 0)
+        self._feather = False
+        self._core = 0.0
+        self.setFlag(QGraphicsItem.ItemStacksBehindParent, True)
+        self.setZValue(-1)
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+        self.setVisible(False)
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return QRectF(self._outer)
+
+    def set_style(self, page_rect: QRectF, color: QColor, *,
+                  feather: bool = False, pad: float = 0.0, core: float = 0.0) -> None:
+        self.prepareGeometryChange()
+        self._page_rect = QRectF(page_rect)
+        self._outer = self._page_rect.adjusted(-pad, -pad, pad, pad)
+        self._color = QColor(color)
+        self._feather = bool(feather)
+        self._core = max(0.0, float(core))
+        self.update()
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:  # noqa: D401
+        if self._color.alpha() <= 0 or self._outer.isEmpty():
+            return
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        if not self._feather:
+            painter.setBrush(self._color)
+            painter.drawRect(self._page_rect.adjusted(-self._pad_or_zero(), -self._pad_or_zero(),
+                                                      self._pad_or_zero(), self._pad_or_zero()))
+            return
+        # 羽化：从最外圈向内多层叠加圆角矩形，外侧淡、靠近页边更实，形成柔和光晕；
+        # 页面本体由父项盖在上面，所以只露出页边外的一圈渐淡边缘。
+        steps = 7
+        outer_pad = max(-self._outer.x(), 0.0)
+        core = min(max(self._core, 0.5), outer_pad)
+        radius = max(1.0, core * 1.6)
+        base_alpha = self._color.alpha()
+        for i in range(steps):
+            t = i / float(steps - 1) if steps > 1 else 1.0  # 0 最外圈 -> 1 最内圈
+            spread = outer_pad + (core - outer_pad) * t
+            col = QColor(self._color)
+            col.setAlpha(max(0, min(255, int(round(base_alpha * (0.10 + 0.90 * (t ** 1.7)))))))
+            painter.setBrush(col)
+            painter.drawRoundedRect(self._page_rect.adjusted(-spread, -spread, spread, spread),
+                                    radius, radius)
+
+    def _pad_or_zero(self) -> float:
+        return max(-self._outer.x(), 0.0)
+
+
 class PageItem(QGraphicsObject):
     """一页（显示为位图，含选中边框）。"""
 
@@ -616,14 +675,8 @@ class PageItem(QGraphicsObject):
         # 背面衬底：同来源文档的页面同一颜色，多文档时一眼能看出哪几页来自同一个文件。
         # 做成子图元（z=-1）而不是扩大 boundingRect，避免影响布局间距和命中测试。
         self._source_index = -1
-        self._back = QGraphicsRectItem(self)
-        # 子项默认画在父项内容之上；要让它待在页面底下必须显式声明
-        self._back.setFlag(QGraphicsItem.ItemStacksBehindParent, True)
-        self._back.setPen(Qt.NoPen)
-        self._back.setBrush(Qt.NoBrush)
-        self._back.setZValue(-1)
-        self._back.setAcceptedMouseButtons(Qt.NoButton)
-        self._back.setAcceptHoverEvents(False)
+        self._source_image = False
+        self._back = SourceBackdropItem(self)
         self._back.setVisible(False)
 
     # ---- 几何 ----
@@ -668,27 +721,39 @@ class PageItem(QGraphicsObject):
     def page_rect_pt(self) -> QRectF:
         return QRectF(0.0, 0.0, self._w, self._h)
 
-    # ---- 背面衬底（来源文档配色）----
+    # ---- 背面衬底（来源文档配色 / 图片页统一色 + 羽化边）----
     def source_index(self) -> int:
         return self._source_index
 
-    def set_source_index(self, index: int) -> None:
+    def is_image_source(self) -> bool:
+        return self._source_image
+
+    def set_source_index(self, index: int, image: bool = False) -> None:
         self._source_index = int(index)
+        self._source_image = bool(image)
         self.update_backdrop()
 
     def update_backdrop(self) -> None:
-        """按当前来源序号、缩放与主题刷新背面那一圈颜色的尺寸和颜色。"""
-        if self._source_index < 0:
+        """按当前来源序号/是否图片、缩放与主题刷新背面衬底的尺寸和颜色。"""
+        if self._source_index < 0 and not self._source_image:
             if self._back.isVisible():
                 self._back.setVisible(False)
             return
-        from .theme import doc_color
+        from .theme import doc_color, image_source_color
 
         zoom = max(0.001, float(getattr(self.canvas, "zoom", 1.0)))
-        # 跟着缩放走：屏幕上始终约 4px 宽的一圈，缩小看也不会糊成一片
-        pad = max(1.2, 4.0 / zoom)
-        self._back.setRect(QRectF(-pad, -pad, self._w + 2 * pad, self._h + 2 * pad))
-        self._back.setBrush(QBrush(doc_color(self._source_index, self.canvas.is_dark())))
+        page_rect = QRectF(0.0, 0.0, self._w, self._h)
+        if self._source_image:
+            # 图片页：固定统一色 + 羽化柔边（约 7px 屏幕宽，并在页边留 2px 实边）
+            core = max(0.8, 2.0 / zoom)
+            pad = core + max(2.5, 5.5 / zoom)
+            self._back.set_style(page_rect, image_source_color(self.canvas.is_dark()),
+                                 feather=True, pad=pad, core=core)
+        else:
+            # PDF 来源色：屏幕上始终约 4px 宽的一圈实色，缩小看也不会糊成一片
+            pad = max(1.2, 4.0 / zoom)
+            self._back.set_style(page_rect, doc_color(self._source_index, self.canvas.is_dark()),
+                                 feather=False, pad=pad)
         self._back.setVisible(True)
 
     def set_selected(self, selected: bool) -> None:

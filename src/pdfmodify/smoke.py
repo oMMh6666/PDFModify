@@ -286,7 +286,7 @@ def run(report_path: str) -> int:
             from . import watermarks as _watermarks
             check("懒加载水印模块已打包（watermarks）",
                   hasattr(_watermarks, "WatermarkDialog")
-                  and hasattr(_watermarks, "WatermarkWorker")
+                  and not hasattr(_watermarks, "WatermarkWorker")
                   and hasattr(_watermarks, "WatermarkConfig")
                   and _watermarks.WATERMARK_DEFAULT_COLOR == "#808080")
         except Exception as exc:  # noqa: BLE001
@@ -303,6 +303,35 @@ def run(report_path: str) -> int:
             pdfcore.close_quietly(wdoc)
         except Exception as exc:  # noqa: BLE001
             check("水印：斜向铺满矢量文字叠加成功", False, repr(exc))
+
+        # ---- V7.7：拖入图片（JPG/PNG/BMP/TIFF）真实格式校验与转 PDF 页 ----
+        try:
+            from PIL import Image
+            img_ok = True
+            img_detail = []
+            for ext, fmt in ((".jpg", "JPEG"), (".png", "PNG"),
+                             (".bmp", "BMP"), (".tiff", "TIFF")):
+                img_path = os.path.join(tmp, f"smoke{ext}")
+                mode = "RGBA" if fmt == "PNG" else "RGB"
+                Image.new(mode, (120, 80), (30, 120, 210, 128)[:4 if mode == "RGBA" else 3]).save(
+                    img_path, format=fmt)
+                kind = pdfcore.inspect_import_file(img_path)
+                idoc = pdfcore.open_image_document(img_path)
+                wm_ok = idoc.page_count == 1 and len(idoc[0].get_images()) >= 1
+                img_ok = img_ok and kind == "image" and wm_ok
+                img_detail.append(f"{ext}:{idoc.page_count}p")
+                pdfcore.close_quietly(idoc)
+            fake_pdf = os.path.join(tmp, "fake_img.pdf")
+            Image.new("RGB", (20, 20), (1, 2, 3)).save(fake_pdf, format="PNG")
+            fake_rejected = False
+            try:
+                pdfcore.open_document(fake_pdf)
+            except pdfcore.PdfError:
+                fake_rejected = True
+            check("图片拖入：JPG/PNG/BMP/TIFF 转 PDF 页 + 伪装 PDF 被拒",
+                  img_ok and fake_rejected, " ".join(img_detail))
+        except Exception as exc:  # noqa: BLE001
+            check("图片拖入：JPG/PNG/BMP/TIFF 转 PDF 页 + 伪装 PDF 被拒", False, repr(exc))
 
         # ---- V7.6：提取对话框（单页 / 整体两种模式）已随 dialogs 打包 ----
         try:

@@ -40,6 +40,14 @@ fitz = lazy_module("fitz")
 # 小于这个尺寸（pt）的框选视为误触（1pt 宽的框会真画出一条黑线）
 MIN_REDACT_PT = 2.0
 
+# 拖入图片支持（V7.7）：仅限这几种常见图片格式，真实格式由 Pillow 内容识别，
+# 不靠扩展名。图片只允许从拖入入口导入，打开对话框/命令行仍只接受 PDF。
+DRAG_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "BMP", "TIFF"})
+DRAG_IMAGE_DEFAULT_DPI = 96.0
+DRAG_IMAGE_MAX_PIXELS = 150_000_000
+PDF_MAX_PAGE_PT = 14400.0
+PDF_HEADER_PROBE_BYTES = 1024
+
 # 深度栅格化兜底的 dpi
 FALLBACK_RASTER_DPI = 200
 
@@ -98,22 +106,172 @@ def doc_is_open(doc: "fitz.Document | None") -> bool:
         return False
 
 
+def looks_like_pdf_file(path: str) -> bool:
+    """按内容判断是不是 PDF（规范允许 %PDF- 前有少量字节，检查前 1024 字节）。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(PDF_HEADER_PROBE_BYTES)
+    except OSError:
+        return False
+    return b"%PDF-" in head
+
+
+def inspect_import_file(path: str) -> str:
+    """校验并识别拖入文件的真实格式：返回 "pdf" 或 "image"；非法/不支持抛 PdfError。
+
+    - PDF：检查文件头存在 %PDF-（后续仍由 open_document 做完整打开校验）
+    - 图片：Pillow 按内容识别格式，仅接受 JPG / PNG / BMP / TIFF
+    - 其他格式（包括伪装成受支持扩展名的文本、GIF、WebP）一律拒绝
+    """
+    if not os.path.isfile(path):
+        raise PdfError(f"文件不存在：{path}")
+    if looks_like_pdf_file(path):
+        return "pdf"
+    try:
+        from PIL import Image, UnidentifiedImageError
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"图片解析组件不可用：{exc}") from exc
+    try:
+        with Image.open(path) as im:
+            fmt = str(im.format or "").upper()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise PdfError("不是有效的 PDF 或图片文件（仅支持 PDF、JPG、PNG、BMP、TIFF）") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"无法识别文件格式：{exc}") from exc
+    if fmt not in DRAG_IMAGE_FORMATS:
+        raise PdfError(f"不支持的图片格式：{fmt or '未知'}（仅支持 JPG、PNG、BMP、TIFF）")
+    return "image"
+
+
+def _image_dpi(info) -> float:
+    """读取图片 DPI 元数据，非法/缺失回退 96 DPI。"""
+    raw = info.get("dpi") if hasattr(info, "get") else None
+    try:
+        if isinstance(raw, (tuple, list)):
+            vals = [float(v) for v in raw if v is not None]
+            vals = [v for v in vals if v > 0]
+            dpi = sum(vals) / len(vals) if vals else DRAG_IMAGE_DEFAULT_DPI
+        elif raw is not None:
+            dpi = float(raw)
+        else:
+            dpi = DRAG_IMAGE_DEFAULT_DPI
+    except (TypeError, ValueError):
+        dpi = DRAG_IMAGE_DEFAULT_DPI
+    # TIFF 等格式缺省元数据常被写成 1 DPI，按 1 DPI 换算会把页面撑到 14400pt 上限，
+    # 因此过低/过高的 DPI 都按缺失处理，回退 96 DPI。
+    if not (24.0 <= dpi <= 2400.0):
+        dpi = DRAG_IMAGE_DEFAULT_DPI
+    return dpi
+
+
+def _image_frame_stream(frame) -> bytes:
+    """把规范化后的图片帧编码成可嵌入 PDF 的字节流（带透明通道用 PNG）。"""
+    from PIL import Image
+
+    has_alpha = (frame.mode in ("RGBA", "LA", "PA")
+                 or (frame.mode == "P" and "transparency" in frame.info))
+    buf = io.BytesIO()
+    if has_alpha:
+        frame.convert("RGBA").save(buf, format="PNG")
+    elif frame.mode == "CMYK":
+        frame.convert("RGB").save(buf, format="JPEG", quality=95)
+    else:
+        rgb = frame.convert("RGB")
+        rgb.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def open_image_document(path: str) -> fitz.Document:
+    """把拖入的图片（JPG/PNG/BMP/TIFF）转成内存中的单/多页 PDF 文档。
+
+    - 真实格式与完整性由 Pillow 校验（verify + 实际取帧），不信任扩展名
+    - 按 EXIF 方向摆正；页面尺寸按图片 DPI 换算 pt（缺失按 96 DPI），
+      超过 PDF 最大页面边长时等比缩小
+    - 多帧 TIFF 每一帧生成一页
+    """
+    if not os.path.isfile(path):
+        raise PdfError(f"文件不存在：{path}")
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"图片解析组件不可用：{exc}") from exc
+
+    name = os.path.basename(path)
+    try:
+        with Image.open(path) as probe:
+            fmt = str(probe.format or "").upper()
+            if fmt not in DRAG_IMAGE_FORMATS:
+                raise PdfError(f"{name}：不支持的图片格式：{fmt or '未知'}（仅支持 JPG、PNG、BMP、TIFF）")
+            probe.verify()
+    except PdfError:
+        raise
+    except UnidentifiedImageError as exc:
+        raise PdfError(f"{name}：不是有效的图片文件") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"{name}：图片已损坏或无法读取（{exc}）") from exc
+
+    doc = fitz.open()
+    try:
+        with Image.open(path) as im:
+            dpi = _image_dpi(im.info)
+            n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+            for frame_idx in range(n_frames):
+                if frame_idx > 0:
+                    im.seek(frame_idx)
+                frame = im.copy()
+                try:
+                    frame = ImageOps.exif_transpose(frame)
+                except Exception:  # noqa: BLE001
+                    pass
+                w, h = frame.size
+                if w <= 0 or h <= 0:
+                    raise PdfError(f"{name}：图片尺寸非法")
+                if w * h > DRAG_IMAGE_MAX_PIXELS:
+                    raise PdfError(f"{name}：图片尺寸过大（{w}×{h}，超过 {DRAG_IMAGE_MAX_PIXELS // 1_000_000} 百万像素限制）")
+                pw = float(w) * 72.0 / dpi
+                ph = float(h) * 72.0 / dpi
+                scale = min(1.0, PDF_MAX_PAGE_PT / max(pw, ph)) if max(pw, ph) > 0 else 1.0
+                pw = max(1.0, pw * scale)
+                ph = max(1.0, ph * scale)
+                stream = _image_frame_stream(frame)
+                page = doc.new_page(width=pw, height=ph)
+                page.insert_image(fitz.Rect(0.0, 0.0, pw, ph), stream=stream,
+                                  keep_proportion=False, overlay=True)
+        if doc.page_count <= 0:
+            raise PdfError(f"{name}：图片没有可用画面")
+        return doc
+    except PdfError:
+        close_quietly(doc)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        close_quietly(doc)
+        raise PdfError(f"{name}：无法导入图片（{exc}）") from exc
+
+
 def open_document(path: str, password: str | None = None) -> fitz.Document:
     """打开 PDF，必要时认证密码。
+
+    V7.7：按真实内容校验（必须存在 %PDF- 文件头，并用 filetype="pdf" 严格打开），
+    避免把伪装成 .pdf 的图片/其他格式当 PDF 打开。
 
     Raises:
         PasswordRequired / WrongPassword / PdfError
     """
     if not os.path.isfile(path):
         raise PdfError(f"文件不存在：{path}")
+    if not looks_like_pdf_file(path):
+        raise PdfError(f"不是有效的 PDF 文件（文件内容不是 PDF）：{os.path.basename(path)}")
     try:
-        doc = fitz.open(path)
+        doc = fitz.open(path, filetype="pdf")
     except Exception as exc:  # noqa: BLE001
         raise PdfError(
             f"无法打开 PDF（可能已损坏或加密）：{os.path.basename(path)}\n{exc}"
         ) from exc
 
     if not doc.needs_pass:
+        if doc.page_count <= 0:
+            close_quietly(doc)
+            raise PdfError(f"PDF 没有可显示的页面：{os.path.basename(path)}")
         return doc
 
     if not password:
@@ -128,6 +286,9 @@ def open_document(path: str, password: str | None = None) -> fitz.Document:
     if not ok:
         doc.close()
         raise WrongPassword("密码错误")
+    if doc.page_count <= 0:
+        close_quietly(doc)
+        raise PdfError(f"PDF 没有可显示的页面：{os.path.basename(path)}")
     return doc
 
 
