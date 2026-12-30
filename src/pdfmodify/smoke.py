@@ -286,6 +286,7 @@ def run(report_path: str) -> int:
             from . import watermarks as _watermarks
             check("懒加载水印模块已打包（watermarks）",
                   hasattr(_watermarks, "WatermarkDialog")
+                  and hasattr(_watermarks, "WatermarkWorker")
                   and hasattr(_watermarks, "WatermarkConfig")
                   and _watermarks.WATERMARK_DEFAULT_COLOR == "#808080")
         except Exception as exc:  # noqa: BLE001

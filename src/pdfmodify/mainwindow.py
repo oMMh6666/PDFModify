@@ -39,6 +39,8 @@ _LAZY_ATTRS: dict[str, str] = {
     "signature_preview_pixmap": "dialogs",
     # V7.3：水印设置对话框及其参数/预览全部懒加载——不点「水印」不导入 watermarks
     "WatermarkDialog": "watermarks",
+    # V7.4：水印后台逐页处理线程（同样懒加载，只有点「应用水印」才开始处理）
+    "WatermarkWorker": "watermarks",
     "PrintError": "printpreview", "PrintPreviewDialog": "printpreview", "print_refs": "printpreview",
 }
 
@@ -93,6 +95,8 @@ class MainWindow(QMainWindow):
         self._toolbar_busy = False
         self._toolbar_layout_pending = False
         self._toolbar_icon_only_actions: tuple[QAction, ...] = ()
+        # V7.4：正在运行的水印后台任务 {"dialog", "sources", "worker", "total"}
+        self._wm_job: dict | None = None
         self._sig_toolbar_menu: QMenu | None = None
         self._sig_toolbar_combo: QComboBox | None = None
         self._sig_toolbar_paths: list[str] = []
@@ -200,8 +204,10 @@ class MainWindow(QMainWindow):
         self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
+        self.model.contentBatchChanged.connect(lambda *_: self._on_edit())
         self.model.structureChanged.connect(self._on_search_structure_changed)
         self.model.contentChanged.connect(lambda *_: self._on_search_content_changed())
+        self.model.contentBatchChanged.connect(lambda *_: self._on_search_content_changed())
         # 撤销栈一变就同步「撤销/重做」按钮与 Ctrl+Z / Ctrl+Y 的可用状态
         self.model.historyChanged.connect(self._refresh_actions)
         self.signatureLibraryLoaded.connect(self._on_signature_library_loaded)
@@ -806,7 +812,7 @@ class MainWindow(QMainWindow):
 
         # V7.3：文字水印（工具栏紧跟「标注」且同一栏）——点击弹出水印设置对话框
         self.act_watermark = QAction("水印", self)
-        self.act_watermark.setToolTip("水印（工具栏或 编辑 菜单）：设置文字水印的文本/颜色/透明度/倾斜角度/密度，确认后铺满页面；可 Ctrl+Z 撤销")
+        self.act_watermark.setToolTip("水印（工具栏或 编辑 菜单）：设置文字水印的文本/颜色/透明度/倾斜角度/密度，确认后后台逐页处理并显示进度（可取消），完成可 Ctrl+Z 撤销")
         self.act_watermark.triggered.connect(self._open_watermark_dialog)
 
         # V6.5：裁剪页面（工具栏「拆页」后）——Word 式裁剪框，应用后只保留框内区域
@@ -901,7 +907,7 @@ class MainWindow(QMainWindow):
             self.act_form: "填写表单（Ctrl+T）：在页面上直接填写 PDF 的文本域 / 复选框，再写入 PDF；含表单的 PDF 双击页面也可进入",
             self.act_redact: "标记密文(涂黑)（Ctrl+B，工具栏或 编辑 菜单进入）",
             self.act_annot: "标注：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容",
-            self.act_watermark: "水印：弹出设置对话框（文字/颜色/透明度/倾斜角度/密度），确认后铺满页面；可 Ctrl+Z 撤销",
+            self.act_watermark: "水印：弹出设置对话框（文字/颜色/透明度/倾斜角度/密度/范围），确认后后台逐页处理并显示进度（可取消），完成可 Ctrl+Z 撤销",
             self.act_crop: "裁剪页面：拖动四角/四边调整保留范围，框外区域会被裁掉；点「应用裁剪」才写入，可 Ctrl+Z 撤销",
             self.act_signature: "签名：把签名图片居中放到当前页面；唯一签名直接置入，多个签名弹出缩略图下拉框；未设置时请到「编辑」最下方「设置签名...」添加",
             self.act_set_signature: "设置签名：添加/管理多张带透明通道的 PNG（保存在程序目录 signature 文件夹），之后在浏览页面右键菜单最下方「签名」选择置入",
@@ -2025,20 +2031,41 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
 
     def _open_watermark_dialog(self) -> None:
-        """工具栏/编辑菜单「水印」（V7.3）：弹出设置对话框，确认后把文字水印铺到页面。
+        """工具栏/编辑菜单「水印」（V7.3/V7.4）：弹出设置对话框，确认后后台逐页添加水印。
 
-        对话框模块（watermarks.py）及水印参数/预览都在这里第一次用到时才懒加载。
+        对话框模块（watermarks.py）及水印参数/预览/工作线程都在这里第一次用到时才懒加载。
+        V7.4：点「应用水印」后对话框不关闭，显示进度和取消按钮；后台线程逐页处理快照副本，
+        完成后主线程一次性换上并记一步撤销，取消/失败则原文档保持不变。
         """
         if not self.model.pages:
             return
         if self._block_tool("watermark"):
+            return
+        if self._wm_job is not None:
+            self._flash("水印正在处理中，请稍候…")
             return
         ref = self.canvas.current_ref() or self.model.pages[0]
         page_w, page_h = self.model.page_size(ref)
         selected = len(self.canvas.selection)
         dialog = _lazy_attr("WatermarkDialog")(
             self, self.settings, (page_w, page_h), selected, len(self.model.pages))
-        if dialog.exec() != QDialog.Accepted:
+        async_ok = hasattr(dialog, "applyRequested") and hasattr(dialog, "cancelRequested")
+        if async_ok:
+            dialog.applyRequested.connect(lambda: self._start_watermark_job(dialog))
+            dialog.cancelRequested.connect(self._cancel_watermark_job)
+        result = dialog.exec()
+        if async_ok:
+            # 实际水印是在 _on_watermark_worker_succeeded 里写入的，这里只负责提示结果
+            if result == QDialog.Accepted:
+                pages = int(getattr(dialog, "applied_pages", 0) or 0)
+                if pages:
+                    self._flash(f"已为 {pages} 页添加水印（叠加在原内容上方，Ctrl+Z 可撤销）")
+                else:
+                    self._flash("水印没有应用成功：请检查水印文字是否为空")
+                self._refresh_actions()
+            return
+        # 兼容旧式同步 FakeDialog（测试替身等）：按旧流程在一次调用里完成
+        if result != QDialog.Accepted:
             return
         cfg = dialog.config()
         scope = dialog.scope()
@@ -2061,6 +2088,188 @@ class MainWindow(QMainWindow):
         else:
             self._flash("水印没有应用成功：请检查水印文字是否为空")
         self._refresh_actions()
+
+    # ------------------------------------------------------------------ #
+    # V7.4 水印后台任务：主线程准备快照/接管结果，后台线程逐页处理快照副本
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _remove_watermark_snapshots(sources) -> None:
+        for source in sources or ():
+            try:
+                os.remove(source.snapshot_path)
+            except OSError:
+                pass
+
+    def _start_watermark_job(self, dialog) -> None:
+        """对话框点「应用水印」：先在主线程做整份快照，再启动后台线程逐页处理。"""
+        if self._wm_job is not None:
+            return
+        cfg = dialog.config()
+        scope = dialog.scope()
+        if scope == "selected" and self.canvas.selection:
+            refs = [r for r in self.model.pages if r.uid in self.canvas.selection]
+        else:
+            refs = list(self.model.pages)
+        dialog.begin_preparing(len(refs))
+        if not refs:
+            dialog.finish_error("没有可添加水印的页面")
+            return
+        # 让「正在准备水印」先画出来，避免整份快照期间界面看起来卡住
+        QApplication.processEvents()
+        if getattr(dialog, "_close_after_cancel", False):
+            dialog.finish_cancel()
+            return
+        # 后台线程运行期间禁止主线程渲染页面（PyMuPDF 不跨线程同时访问）
+        self.canvas.set_render_paused(True)
+        try:
+            sources = self.model.prepare_watermark_sources(refs)
+        except Exception as exc:  # noqa: BLE001
+            self.canvas.set_render_paused(False)
+            dialog.finish_error(str(exc))
+            return
+        if not sources:
+            self.canvas.set_render_paused(False)
+            dialog.finish_error("没有可添加水印的页面")
+            return
+        total = sum(len(source.page_nos) for source in sources)
+        jobs = [{"doc_id": source.doc_id, "page_nos": source.page_nos,
+                 "snapshot_path": source.snapshot_path} for source in sources]
+        try:
+            worker = _lazy_attr("WatermarkWorker")(jobs, cfg.to_spec())
+        except Exception as exc:  # noqa: BLE001
+            self._remove_watermark_snapshots(sources)
+            self.canvas.set_render_paused(False)
+            dialog.finish_error(str(exc))
+            return
+        self._wm_job = {"dialog": dialog, "sources": sources, "worker": worker,
+                        "total": total, "cancel_requested": False}
+        worker.progress.connect(dialog.set_progress, Qt.QueuedConnection)
+        worker.succeeded.connect(self._on_watermark_worker_succeeded, Qt.QueuedConnection)
+        worker.failed.connect(self._on_watermark_worker_failed, Qt.QueuedConnection)
+        worker.cancelled.connect(self._on_watermark_worker_cancelled, Qt.QueuedConnection)
+        dialog.begin_progress(total)
+        worker.start()
+
+    def _cancel_watermark_job(self) -> None:
+        job = self._wm_job
+        if job is None:
+            return
+        job["cancel_requested"] = True
+        worker = job.get("worker")
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _take_watermark_job(self) -> dict | None:
+        """取出并收尾当前水印任务：等后台线程完全退出、恢复画布渲染。"""
+        job = self._wm_job
+        if job is None:
+            return None
+        self._wm_job = None
+        worker = job.get("worker")
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.wait(10000)
+            except Exception:  # noqa: BLE001
+                pass
+        self.canvas.set_render_paused(False)
+        return job
+
+    def _on_watermark_worker_succeeded(self, results) -> None:
+        job = self._take_watermark_job()
+        if job is None:
+            for item in results or ():
+                if isinstance(item, dict):
+                    pdfcore.close_quietly(item.get("doc"))
+            return
+        dialog = job["dialog"]
+        sources = job["sources"]
+        worker = job.get("worker")
+        if job.get("cancel_requested") or getattr(dialog, "_cancelling", False):
+            # 用户已点取消/关闭：即使后台刚好跑完，也不接管结果，原文档保持不变
+            for item in results or ():
+                if isinstance(item, dict):
+                    pdfcore.close_quietly(item.get("doc"))
+            self._remove_watermark_snapshots(sources)
+            if worker is not None:
+                worker.deleteLater()
+            dialog.finish_cancel("已取消，文档未修改")
+            return
+        by_doc: dict[int, dict] = {}
+        for item in results or ():
+            if not isinstance(item, dict):
+                continue
+            try:
+                by_doc[int(item.get("doc_id"))] = item
+            except (TypeError, ValueError):
+                pdfcore.close_quietly(item.get("doc"))
+        completed = []
+        used_ids: set[int] = set()
+        for source in sources:
+            item = by_doc.get(source.doc_id)
+            if item is None:
+                try:
+                    os.remove(source.snapshot_path)
+                except OSError:
+                    pass
+                continue
+            new_doc = item.get("doc")
+            pages = tuple(int(p) for p in (item.get("pages") or ()))
+            if new_doc is None or not pages:
+                pdfcore.close_quietly(new_doc)
+                try:
+                    os.remove(source.snapshot_path)
+                except OSError:
+                    pass
+                continue
+            completed.append((source.doc_id, pages, new_doc, source.snapshot_path))
+            used_ids.add(source.doc_id)
+        for doc_id, item in by_doc.items():
+            if doc_id not in used_ids:
+                pdfcore.close_quietly(item.get("doc"))
+        if worker is not None:
+            worker.deleteLater()
+        try:
+            pages_applied = self.model.commit_watermarks(completed)
+        except Exception as exc:  # noqa: BLE001
+            for _doc_id, _pages, new_doc, snap_path in completed:
+                pdfcore.close_quietly(new_doc)
+                try:
+                    os.remove(snap_path)
+                except OSError:
+                    pass
+            dialog.finish_error(str(exc))
+            return
+        if pages_applied > 0:
+            dialog.applied_pages = pages_applied
+            dialog.finish_success()
+        else:
+            dialog.finish_error("水印没有应用成功：请检查水印文字是否为空")
+
+    def _on_watermark_worker_failed(self, message: str) -> None:
+        job = self._take_watermark_job()
+        if job is None:
+            return
+        dialog = job["dialog"]
+        self._remove_watermark_snapshots(job["sources"])
+        worker = job.get("worker")
+        if worker is not None:
+            worker.deleteLater()
+        dialog.finish_error(str(message or "未知错误"))
+
+    def _on_watermark_worker_cancelled(self) -> None:
+        job = self._take_watermark_job()
+        if job is None:
+            return
+        dialog = job["dialog"]
+        self._remove_watermark_snapshots(job["sources"])
+        worker = job.get("worker")
+        if worker is not None:
+            worker.deleteLater()
+        dialog.finish_cancel("已取消，文档未修改")
 
     def _commit_pending_annotations(self) -> bool:
         """保存 / 打印 / 提取 / 拼版 / 拆分前，把还没应用的标注先叠进页面。"""
@@ -2949,6 +3158,19 @@ class MainWindow(QMainWindow):
                 self._screen_hooked = True
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        # 后台水印任务运行中：先请求取消并等线程安全收尾，不让窗口直接销毁
+        if self._wm_job is not None:
+            self._cancel_watermark_job()
+            job = self._wm_job or {}
+            worker = job.get("worker")
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.wait(5000)
+                except Exception:  # noqa: BLE001
+                    pass
+            event.ignore()
+            return
         # 和"关闭当前文档"同一套询问逻辑：保存/丢弃/取消
         if self._ask_on_close and self.model.pages and not self.close_document():
             event.ignore()

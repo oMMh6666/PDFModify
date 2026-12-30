@@ -154,9 +154,12 @@ class Canvas(QGraphicsView):
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(0)
         self._render_timer.timeout.connect(self._render_tick)
+        # V7.4：后台线程处理水印等 PDF 操作期间暂停主线程渲染，避免 PyMuPDF 跨线程同时访问
+        self._render_paused = False
 
         self.model.structureChanged.connect(self.rebuild)
         self.model.contentChanged.connect(self._on_content_changed)
+        self.model.contentBatchChanged.connect(self._on_batch_content_changed)
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self.horizontalScrollBar().valueChanged.connect(self._on_scroll)
 
@@ -569,7 +572,20 @@ class Canvas(QGraphicsView):
         self._schedule_render(30)
         self.viewport().update()
 
+    def set_render_paused(self, paused: bool) -> None:
+        """暂停/恢复页面位图渲染（后台线程操作 PDF 期间主线程不碰 PyMuPDF）。"""
+        paused = bool(paused)
+        if paused == self._render_paused:
+            return
+        self._render_paused = paused
+        if paused:
+            self._render_timer.stop()
+        else:
+            self._schedule_render(0)
+
     def _schedule_render(self, delay: int = 0) -> None:
+        if self._render_paused:
+            return
         if delay == 0 or not self._render_timer.isActive():
             self._render_timer.start(max(0, delay))
 
@@ -587,7 +603,7 @@ class Canvas(QGraphicsView):
         return missing
 
     def _render_tick(self) -> None:
-        if not self.items:
+        if self._render_paused or not self.items:
             return
         deadline = time.perf_counter() + 0.012
         before = self._missing_count()
@@ -743,6 +759,41 @@ class Canvas(QGraphicsView):
             if changed:
                 self.relayout()
                 self.viewport().update()
+
+    def _on_batch_content_changed(self, changes) -> None:
+        """一批页面内容同时变化：一次遍历清缓存/失效位图，大量页面时避免逐页 O(N²) 刷新。"""
+        changed = {(int(doc_id), int(page_no)) for doc_id, page_no in (changes or ())}
+        if not changed:
+            return
+        for doc_id, page_no in changed:
+            self.cache.drop_page(doc_id, page_no)
+        sel = self._text_sel
+        if sel is not None:
+            ref = self.model.find(sel.get("uid", ""))
+            if ref is not None and (ref.doc_id, ref.page_no) in changed:
+                self._clear_text_selection()
+        if self._text_objects:
+            stale = False
+            for uid in self._text_objects:
+                ref = self.model.find(uid)
+                if ref is not None and (ref.doc_id, ref.page_no) in changed:
+                    stale = True
+                    break
+            if stale:
+                self._clear_text_selection()
+        for item in self.items.values():
+            if (item.ref.doc_id, item.ref.page_no) in changed:
+                item.reset_pixmap()
+        geometry_changed = False
+        for ref in self.model.pages:
+            if (ref.doc_id, ref.page_no) in changed:
+                item = self.items.get(ref.uid)
+                if item is not None and item.sync_geometry():
+                    geometry_changed = True
+        if geometry_changed:
+            self.relayout()
+            self.viewport().update()
+        self._schedule_render(0)
 
     # ------------------------------------------------------------------ #
     # 搜索高亮（Ctrl+F）

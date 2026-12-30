@@ -1243,6 +1243,41 @@ def watermark_tile_centers(page_w: float, page_h: float, block_w: float, block_h
     return centers
 
 
+@dataclass
+class WatermarkPlan:
+    """一次水印任务预计算好的参数/字体/叠加页缓存（可在后台线程逐页复用）。"""
+    lines: list[str]
+    line_ws: list[float]
+    block_w: float
+    block_h: float
+    line_h: float
+    size: float
+    density: float
+    angle: float
+    color: tuple[float, float, float]
+    opacity: float
+    font_file: str
+    measure_font: object
+    tmp_font: str
+    cos: float
+    sin: float
+    rotated: bool
+    # (页宽, 页高) -> (透明叠加页 doc, 每页水印块数)；同尺寸页面共用一个叠加页，
+    # 避免大量页面时每页都重新建叠加文档/嵌入字体导致耗时和内存暴涨
+    overlays: dict = field(default_factory=dict)
+
+    def close(self) -> None:
+        for key in list(self.overlays):
+            overlay, _tiles = self.overlays.pop(key)
+            close_quietly(overlay)
+        if self.tmp_font:
+            try:
+                os.remove(self.tmp_font)
+            except OSError:
+                pass
+            self.tmp_font = ""
+
+
 def _prepare_watermark_font(text: str, bold: bool) -> tuple[str, "fitz.Font", str]:
     """给水印文字准备一套带中文字形的字体子集。
 
@@ -1301,22 +1336,13 @@ def _stamp_overlay_page(doc: fitz.Document, page_no: int, page_rect: "fitz.Rect"
                 _LOG.warning("叠加水印后恢复 CropBox 失败 page=%s: %s", page_no, exc)
 
 
-def apply_watermark_pages(doc: fitz.Document, page_nos: Sequence[int], spec: dict
-                          ) -> tuple[int, int]:
-    """把文字水印叠加到若干页最上方（不改原内容），返回 (成功页数, 水印块数)。
-
-    spec: {"text": 多行文本, "color": "#808080", "opacity": 0~1,
-           "angle": 顺时针角度（默认 -45）, "size": 字号 pt, "density": 10~100,
-           "bold": 是否粗体}
-    透明度用 ExtGState(/ca) 写进叠加页，原 PDF 的文字/图片/表单控件全部保留，
-    之后可整步撤销。字体按实际用到的字裁成小子集嵌入，中文在其它阅读器也正常显示。
-    """
-    if not doc_is_open(doc) or not page_nos:
-        return 0, 0
+def prepare_watermark(spec: dict) -> WatermarkPlan:
+    """预解析水印参数并准备字体子集；返回的 plan 需要调用方在用完后 close()。"""
     raw_text = str(spec.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
     lines = [line.rstrip() for line in raw_text.split("\n") if line.strip()]
     if not lines:
-        return 0, 0
+        return WatermarkPlan([], [], 0.0, 0.0, 0.0, 0.0, 50.0, -45.0,
+                             (0.502, 0.502, 0.502), 0.25, "", None, "", 1.0, 0.0, False)
     text = "\n".join(lines)
     color = _parse_hex_color(spec.get("color"), fallback=(0.502, 0.502, 0.502))
     try:
@@ -1353,63 +1379,119 @@ def apply_watermark_pages(doc: fitz.Document, page_nos: Sequence[int], spec: dic
                 w = len(line) * size
             line_ws.append(max(w, size * 0.5))
         block_w = max(line_ws)
-
         rad = math.radians(angle)
         c, s = math.cos(rad), math.sin(rad)
-        rotated = abs(angle) >= 0.01
-
-        pages_done = 0
-        tiles_done = 0
-        for page_no in page_nos:
-            try:
-                pno = int(page_no)
-            except (TypeError, ValueError):
-                continue
-            if not (0 <= pno < doc.page_count):
-                continue
-            page = doc.load_page(pno)
-            page_rect = fitz.Rect(page.rect)
-            if page_rect.width <= 0.5 or page_rect.height <= 0.5:
-                continue
-            centers = watermark_tile_centers(page_rect.width, page_rect.height, block_w,
-                                             block_h, size, density, angle)
-            if not centers:
-                continue
-            overlay = fitz.open()
-            try:
-                op = overlay.new_page(width=page_rect.width, height=page_rect.height)
-                for cx, cy in centers:
-                    morph = None
-                    if rotated:
-                        morph = (fitz.Point(cx, cy), fitz.Matrix(c, -s, s, c, 0, 0))
-                    for index, line in enumerate(lines):
-                        line_top = cy - block_h / 2.0 + index * line_h
-                        baseline = line_top + (line_h - size) / 2.0 + size * 0.88
-                        kwargs: dict = {"fontsize": size, "color": color, "fill_opacity": opacity}
-                        if font_file:
-                            kwargs.update(fontname=WATERMARK_FONT_RES, fontfile=font_file)
-                        else:
-                            kwargs.update(fontname="china-s")
-                        if morph is not None:
-                            kwargs["morph"] = morph
-                        try:
-                            op.insert_text((cx - line_ws[index] / 2.0, baseline), line, **kwargs)
-                        except Exception as exc:  # noqa: BLE001
-                            _LOG.warning("跳过无法绘制的水印文字 %r: %s", line, exc)
-                _stamp_overlay_page(doc, pno, page_rect, overlay)
-                pages_done += 1
-                tiles_done += len(centers)
-            finally:
-                close_quietly(overlay)
-        return pages_done, tiles_done
+        return WatermarkPlan(
+            lines=lines, line_ws=line_ws, block_w=block_w, block_h=block_h, line_h=line_h,
+            size=size, density=density, angle=angle, color=color, opacity=opacity,
+            font_file=font_file, measure_font=measure_font, tmp_font=tmp_font,
+            cos=c, sin=s, rotated=abs(angle) >= 0.01)
     except Exception as exc:  # noqa: BLE001
-        raise PdfError(f"叠加水印失败：{exc}") from exc
-    finally:
         if tmp_font:
             try:
                 os.remove(tmp_font)
             except OSError:
                 pass
+        raise PdfError(f"准备水印字体失败：{exc}") from exc
+
+
+def _watermark_overlay_for(plan: WatermarkPlan, page_w: float, page_h: float):
+    """取得（或按页面尺寸创建）这一尺寸用的透明水印叠加页，返回 (doc|None, 水印块数)。"""
+    key = (round(float(page_w), 3), round(float(page_h), 3))
+    if key in plan.overlays:
+        return plan.overlays[key]
+    centers = watermark_tile_centers(page_w, page_h, plan.block_w, plan.block_h,
+                                     plan.size, plan.density, plan.angle)
+    if not centers:
+        plan.overlays[key] = (None, 0)
+        return None, 0
+    overlay = fitz.open()
+    try:
+        op = overlay.new_page(width=page_w, height=page_h)
+        for cx, cy in centers:
+            morph = None
+            if plan.rotated:
+                morph = (fitz.Point(cx, cy), fitz.Matrix(plan.cos, -plan.sin, plan.sin, plan.cos, 0, 0))
+            for index, line in enumerate(plan.lines):
+                line_top = cy - plan.block_h / 2.0 + index * plan.line_h
+                baseline = line_top + (plan.line_h - plan.size) / 2.0 + plan.size * 0.88
+                kwargs: dict = {"fontsize": plan.size, "color": plan.color,
+                                "fill_opacity": plan.opacity}
+                if plan.font_file:
+                    kwargs.update(fontname=WATERMARK_FONT_RES, fontfile=plan.font_file)
+                else:
+                    kwargs.update(fontname="china-s")
+                if morph is not None:
+                    kwargs["morph"] = morph
+                try:
+                    op.insert_text((cx - plan.line_ws[index] / 2.0, baseline), line, **kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    _LOG.warning("跳过无法绘制的水印文字 %r: %s", line, exc)
+    except Exception as exc:  # noqa: BLE001
+        close_quietly(overlay)
+        raise PdfError(f"生成水印叠加页失败：{exc}") from exc
+    # 同尺寸页共用一份叠加页；尺寸种类很多时最多保留 8 份，避免反而占用过多内存
+    while len(plan.overlays) >= 8:
+        old_key = next(iter(plan.overlays))
+        old_doc, _old_tiles = plan.overlays.pop(old_key)
+        close_quietly(old_doc)
+    plan.overlays[key] = (overlay, len(centers))
+    return overlay, len(centers)
+
+
+def apply_watermark_page(doc: fitz.Document, page_no: int, plan: WatermarkPlan) -> int:
+    """把水印叠加到一页最上方（不改原内容），返回该页水印块数（0 表示跳过该页）。"""
+    if not doc_is_open(doc) or not plan.lines:
+        return 0
+    try:
+        pno = int(page_no)
+    except (TypeError, ValueError):
+        return 0
+    if not (0 <= pno < doc.page_count):
+        return 0
+    try:
+        page = doc.load_page(pno)
+        page_rect = fitz.Rect(page.rect)
+        if page_rect.width <= 0.5 or page_rect.height <= 0.5:
+            return 0
+        overlay, tiles = _watermark_overlay_for(plan, page_rect.width, page_rect.height)
+        if overlay is None or tiles <= 0:
+            return 0
+        _stamp_overlay_page(doc, pno, page_rect, overlay)
+        return tiles
+    except PdfError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"第 {pno + 1} 页叠加水印失败：{exc}") from exc
+
+
+def apply_watermark_pages(doc: fitz.Document, page_nos: Sequence[int], spec: dict
+                          ) -> tuple[int, int]:
+    """把文字水印叠加到若干页最上方（不改原内容），返回 (成功页数, 水印块数)。
+
+    spec: {"text": 多行文本, "color": "#808080", "opacity": 0~1,
+           "angle": 顺时针角度（默认 -45）, "size": 字号 pt, "density": 10~100,
+           "bold": 是否粗体}
+    透明度用 ExtGState(/ca) 写进叠加页，原 PDF 的文字/图片/表单控件全部保留，
+    之后可整步撤销。字体按实际用到的字裁成小子集嵌入，中文在其它阅读器也正常显示。
+    同尺寸页面共用一份透明叠加页（不逐页重复嵌字体），大量页面时更快更省内存。
+    """
+    if not doc_is_open(doc) or not page_nos:
+        return 0, 0
+    plan = prepare_watermark(spec)
+    try:
+        if not plan.lines:
+            return 0, 0
+        pages_done = 0
+        tiles_done = 0
+        for page_no in page_nos:
+            tiles = apply_watermark_page(doc, page_no, plan)
+            if tiles > 0:
+                pages_done += 1
+                tiles_done += tiles
+        return pages_done, tiles_done
+    finally:
+        plan.close()
 
 
 # --------------------------------------------------------------------------- #
