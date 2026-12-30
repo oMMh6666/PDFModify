@@ -158,6 +158,7 @@ class Canvas(QGraphicsView):
         self.model.structureChanged.connect(self.rebuild)
         self.model.contentChanged.connect(self._on_content_changed)
         self.model.contentBatchChanged.connect(self._on_batch_content_changed)
+        self.model.pageSizesResolved.connect(self._on_page_sizes_resolved)
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self.horizontalScrollBar().valueChanged.connect(self._on_scroll)
 
@@ -788,6 +789,42 @@ class Canvas(QGraphicsView):
             self.relayout()
             self.viewport().update()
         self._schedule_render(0)
+
+    # ------------------------------------------------------------------ #
+    # V7.8：后台页面尺寸到达后的增量重排
+    # ------------------------------------------------------------------ #
+    def _relayout_keep_anchor(self) -> None:
+        """重新排版但保持当前阅读位置：以“视口中心相对当前页的偏移”为锚点。"""
+        ref = self.current_ref()
+        item = self.items.get(ref.uid) if ref else None
+        if item is None:
+            self.relayout()
+            return
+        old_pos = item.pos()
+        center_scene = self.mapToScene(self.viewport().rect().center())
+        offset = QPointF(center_scene.x() - old_pos.x(), center_scene.y() - old_pos.y())
+        self.relayout()
+        new_pos = item.pos()
+        self.centerOn(QPointF(new_pos.x() + offset.x(), new_pos.y() + offset.y()))
+
+    def _on_page_sizes_resolved(self, changes) -> None:
+        """后台取回的页面尺寸和占位尺寸不同：更新图元几何，按锚点重排并补渲染。"""
+        keys = {(int(doc_id), int(page_no)) for doc_id, page_no in (changes or ())}
+        if not keys:
+            return
+        touched = False
+        for ref in self.model.pages:
+            if (ref.doc_id, ref.page_no) not in keys:
+                continue
+            item = self.items.get(ref.uid)
+            if item is not None and item.sync_geometry():
+                touched = True
+        if not touched:
+            return
+        self._relayout_keep_anchor()
+        self._vis = None
+        self._schedule_render(0)
+        self.viewport().update()
 
     # ------------------------------------------------------------------ #
     # 搜索高亮（Ctrl+F）

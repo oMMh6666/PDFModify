@@ -106,6 +106,26 @@ def doc_is_open(doc: "fitz.Document | None") -> bool:
         return False
 
 
+def is_network_path(path: str) -> bool:
+    """路径是否位于网络共享（UNC 路径或映射的网络驱动器）。"""
+    try:
+        p = os.path.abspath(path)
+    except Exception:  # noqa: BLE001
+        return False
+    if p.startswith("\\\\"):
+        return True
+    if len(p) >= 2 and p[1] == ":":
+        import sys
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                # DRIVE_REMOTE = 4（映射的网络驱动器）
+                return int(ctypes.windll.kernel32.GetDriveTypeW(p[:3])) == 4
+            except Exception:  # noqa: BLE001
+                return False
+    return False
+
+
 def looks_like_pdf_file(path: str) -> bool:
     """按内容判断是不是 PDF（规范允许 %PDF- 前有少量字节，检查前 1024 字节）。"""
     try:

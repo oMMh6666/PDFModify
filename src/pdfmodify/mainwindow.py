@@ -204,6 +204,7 @@ class MainWindow(QMainWindow):
         self.model.structureChanged.connect(self._on_search_structure_changed)
         self.model.contentChanged.connect(lambda *_: self._on_search_content_changed())
         self.model.contentBatchChanged.connect(lambda *_: self._on_search_content_changed())
+        self.model.fillableChecked.connect(self._on_fillable_checked)
         # 撤销栈一变就同步「撤销/重做」按钮与 Ctrl+Z / Ctrl+Y 的可用状态
         self.model.historyChanged.connect(self._refresh_actions)
         self.signatureLibraryLoaded.connect(self._on_signature_library_loaded)
@@ -1307,6 +1308,11 @@ class MainWindow(QMainWindow):
         self.act_signature.setToolTip(sig_msg.replace("\n", " ") if sig_msg and not sig_ok else tip["signature"])
         self.act_watermark.setToolTip(wm_msg.replace("\n", " ") if wm_msg and not wm_ok else tip["watermark"])
 
+    def _on_fillable_checked(self, doc_id: int, has_fillable: bool) -> None:
+        """V7.8：后台表单检测完成 → 刷新「填写」按钮可用状态。"""
+        if self.model.pages:
+            self._refresh_actions()
+
     def _refresh_actions(self) -> None:
         has_pages = bool(self.model.pages)
         has_sel = bool(self.canvas.selection)
@@ -2083,7 +2089,7 @@ class MainWindow(QMainWindow):
         if self._block_tool("watermark"):
             return
         ref = self.canvas.current_ref() or self.model.pages[0]
-        page_w, page_h = self.model.page_size(ref)
+        page_w, page_h = self.model.ensure_page_size(ref)
         selected = len(self.canvas.selection)
         dialog = _lazy_attr("WatermarkDialog")(
             self, self.settings, (page_w, page_h), selected, len(self.model.pages))
@@ -2434,6 +2440,7 @@ class MainWindow(QMainWindow):
             self._flash("正在填写表单：请先点「应用填写」或按 Esc 退出再拆分")
             return
         split_tpls = templates.load_split_templates()
+        self.model.ensure_all_sizes()   # V7.8：后台还在取尺寸时先补齐，拆页要精确几何
         selected_refs = self.canvas.selected_refs()
         sizes_selected = [self.model.display_size(r) for r in selected_refs]
         sizes_all = [self.model.display_size(r) for r in self.model.pages]
@@ -2542,6 +2549,7 @@ class MainWindow(QMainWindow):
             return
         if not self._commit_pending_annotations():
             return
+        self.model.ensure_all_sizes()   # V7.8：后台还在取尺寸时先补齐，打印要精确分页
         dialog = _lazy_attr("PrintPreviewDialog")(self.model, list(self.model.pages),
                                                   self.canvas.selected_refs(), self.settings, self)
         if dialog.exec() != QDialog.Accepted:
@@ -2697,6 +2705,7 @@ class MainWindow(QMainWindow):
         total_pages = len(self.model.pages)
         # 导出的页在当前文档里的页码（1 起）：导出选中页时保留原页码，方便对回原文件
         numbers = [self.model.index_of(ref.uid) + 1 for ref in refs]
+        self.model.ensure_page_size(refs[0])
         first_pt = self.model.display_size(refs[0])
         dialog = _lazy_attr("JpegExportDialog")(stem, numbers, total_pages, first_pt, self._desktop_dir(),
                                                 self, dpi=self._jpg_dpi, quality=self._jpg_quality)

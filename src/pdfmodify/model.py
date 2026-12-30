@@ -22,11 +22,18 @@ from typing import Iterable, Iterator
 from ._lazy import lazy_module
 
 fitz = lazy_module("fitz")  # V7：延迟导入，启动时不加载 PyMuPDF
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QThread, Signal
 
 from . import paths, pdfcore
+from .streamloader import PageInfoLoader
 
 _LOG = logging.getLogger(__name__)
+
+# V7.8：网络盘大 PDF 边读边加载
+# 文件在网络共享上且不小于 8MB 时，打开后不立即逐页取全部尺寸：
+# 先用第 1 页尺寸作等比例占位让首屏立刻出来，其余页面尺寸/表单检测放后台线程。
+STREAM_MIN_BYTES = 8 * 1024 * 1024
+DEFAULT_PAGE_PT = (595.28, 841.89)  # A4 兜底
 
 
 @dataclass
@@ -65,6 +72,10 @@ class Model(QObject):
     contentBatchChanged = Signal(object)
     # 撤销栈变化
     historyChanged = Signal()
+    # V7.8：后台加载的页面尺寸到达且与占位尺寸不同，参数 [(doc_id, page_no), ...]
+    pageSizesResolved = Signal(object)
+    # V7.8：后台表单检测完成（是否有可填写控件），参数 doc_id, bool
+    fillableChecked = Signal(int, bool)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -79,7 +90,16 @@ class Model(QObject):
         self._form_cache: dict[tuple[int, int, int], list[pdfcore.FormField]] = {}
         # 每份文档是否含可填写控件：doc_id -> bool（撤销还原会清掉重算）
         self._fillable_cache: dict[int, bool] = {}
+        # 每份文档是否存在任何表单控件（含不可填写的）：doc_id -> bool，供 document_has_forms 快速判断
+        self._has_forms_cache: dict[int, bool] = {}
         self._tmp_seq = 0
+        # ---- V7.8 后台逐页加载状态 ----
+        # 正在后台取尺寸的文档：doc_id -> 第 1 页尺寸（所有未返回页的等比例占位尺寸）
+        self._pending_size_docs: dict[int, tuple[float, float]] = {}
+        # 后台表单检测还没完成的文档
+        self._fillable_pending: set[int] = set()
+        self._loaders: dict[int, PageInfoLoader] = {}
+        self._retired_loaders: list[PageInfoLoader] = []  # 没能立刻 join 的线程，留住引用防析构崩溃
 
     # ------------------------------------------------------------------ #
     # 基础访问
@@ -103,20 +123,80 @@ class Model(QObject):
         return self._docs.get(ref.doc_id)
 
     def page_size(self, ref: PageRef) -> tuple[float, float]:
-        """页面视觉尺寸（pt，已含文档自身 /Rotate）。"""
+        """页面视觉尺寸（pt，已含文档自身 /Rotate）。
+
+        V7.8：网络大文件在后台加载未完成时，未取到的页先返回第 1 页尺寸作占位
+        （不写入缓存，后台真实尺寸到达后立即覆盖并通知画布重排）。
+        """
         key = (ref.doc_id, ref.page_no)
         cached = self._sizes.get(key)
         if cached:
             return cached
+        estimate = self._pending_size_docs.get(ref.doc_id)
+        if estimate is not None and self._versions.get(key, 0) == 0:
+            return estimate
         doc = self.doc_of(ref)
         if doc is None:
-            return (595.28, 841.89)
+            return DEFAULT_PAGE_PT
         try:
             size = pdfcore.page_size_pt(doc, ref.page_no)
         except pdfcore.PdfError:
-            size = (595.28, 841.89)
+            size = DEFAULT_PAGE_PT
         self._sizes[key] = size
         return size
+
+    def ensure_page_size(self, ref: PageRef) -> tuple[float, float]:
+        """立即取某页的精确尺寸（需要精确几何的功能调用，比如水印预览）。"""
+        key = (ref.doc_id, ref.page_no)
+        cached = self._sizes.get(key)
+        if cached is not None:
+            return cached
+        estimate = self._pending_size_docs.get(ref.doc_id)
+        info = self._docs.get(ref.doc_id)
+        if info is None:
+            return DEFAULT_PAGE_PT
+        try:
+            size = pdfcore.page_size_pt(info.doc, ref.page_no)
+        except pdfcore.PdfError:
+            size = estimate or DEFAULT_PAGE_PT
+        self._sizes[key] = size
+        if (estimate is not None and (abs(size[0] - estimate[0]) > 0.01
+                                      or abs(size[1] - estimate[1]) > 0.01)):
+            self.pageSizesResolved.emit([(ref.doc_id, ref.page_no)])
+        return size
+
+    def ensure_all_sizes(self) -> None:
+        """把后台还没取完的页面尺寸同步补齐（打印预览/拆页等需要精确几何前调用）。
+
+        后台线程本身不停：它还会继续完成表单检测，只是它的尺寸结果会被忽略。
+        """
+        for doc_id in list(self._pending_size_docs):
+            estimate = self._pending_size_docs.pop(doc_id)
+            info = self._docs.get(doc_id)
+            if info is None:
+                continue
+            changed: list[tuple[int, int]] = []
+            try:
+                n = info.doc.page_count
+            except Exception:  # noqa: BLE001
+                continue
+            for pno in range(n):
+                key = (doc_id, pno)
+                if key in self._sizes:
+                    continue
+                try:
+                    size = pdfcore.page_size_pt(info.doc, pno)
+                except pdfcore.PdfError:
+                    size = estimate
+                self._sizes[key] = size
+                if abs(size[0] - estimate[0]) > 0.01 or abs(size[1] - estimate[1]) > 0.01:
+                    changed.append((doc_id, pno))
+            if changed:
+                self.pageSizesResolved.emit(changed)
+
+    def has_pending_sizes(self) -> bool:
+        """是否还有后台页面尺寸正在加载。"""
+        return bool(self._pending_size_docs)
 
     def display_size(self, ref: PageRef) -> tuple[float, float]:
         """把用户旋转算进去后的显示尺寸（宽, 高，pt）。"""
@@ -171,7 +251,11 @@ class Model(QObject):
     # 打开文档
     # ------------------------------------------------------------------ #
     def open_document(self, path: str, password: str | None = None) -> tuple[DocInfo, list[PageRef]]:
-        """打开一个 PDF 并登记，返回 (文档信息, 页引用列表)。不改变页面顺序。"""
+        """打开一个 PDF 并登记，返回 (文档信息, 页引用列表)。不改变页面顺序。
+
+        V7.8：网络共享盘上 ≥8MB 的 PDF 走“边读边加载”——立即返回，
+        页面尺寸先用第 1 页做等比例占位，其余在后台线程逐页取回后增量更新。
+        """
         doc = pdfcore.open_document(path, password)
         doc_id = self._next_doc_id
         self._next_doc_id += 1
@@ -179,7 +263,76 @@ class Model(QObject):
                        name=os.path.basename(path))
         self._docs[doc_id] = info
         refs = [PageRef(doc_id, i) for i in range(doc.page_count)]
+        if self._should_stream(path, len(refs)):
+            self._start_background_scan(doc_id, path, password)
         return info, refs
+
+    @staticmethod
+    def _should_stream(path: str, page_count: int) -> bool:
+        """是否启用后台逐页加载：网络路径 + 文件 ≥ 8MB + 多页。"""
+        if page_count < 2:
+            return False
+        try:
+            if os.path.getsize(path) < STREAM_MIN_BYTES:
+                return False
+        except OSError:
+            return False
+        return pdfcore.is_network_path(path)
+
+    def _start_background_scan(self, doc_id: int, path: str, password: str | None) -> None:
+        info = self._docs[doc_id]
+        try:
+            estimate = pdfcore.page_size_pt(info.doc, 0)
+        except pdfcore.PdfError:
+            estimate = DEFAULT_PAGE_PT
+        self._sizes[(doc_id, 0)] = estimate
+        self._pending_size_docs[doc_id] = estimate
+        self._fillable_pending.add(doc_id)
+        loader = PageInfoLoader(doc_id, path, password, start_page=1, parent=self)
+        loader.batchReady.connect(self._on_loader_batch)
+        loader.formScanDone.connect(self._on_loader_form_done)
+        loader.formsChecked.connect(self._on_loader_forms_checked)
+        loader.scanFinished.connect(self._on_loader_finished)
+        self._loaders[doc_id] = loader
+        # 低优先级：后台扫页面信息不能和首屏渲染/滚动抢 CPU
+        loader.start(QThread.Priority.LowPriority)
+
+    # ---- 后台加载线程回主线程后的处理 ----
+    def _on_loader_batch(self, doc_id: int, batch: object) -> None:
+        estimate = self._pending_size_docs.get(doc_id)
+        if estimate is None or doc_id not in self._docs:
+            return
+        changed: list[tuple[int, int]] = []
+        for pno, w, h in batch:  # type: ignore[misc]
+            key = (doc_id, int(pno))
+            if self._versions.get(key, 0) != 0:
+                continue  # 打开后被编辑过的页，尺寸以编辑后的文档为准（page_size 会同步取）
+            w = float(w)
+            h = float(h)
+            old = self._sizes.get(key, estimate)
+            self._sizes[key] = (w, h)
+            if abs(old[0] - w) > 0.01 or abs(old[1] - h) > 0.01:
+                changed.append(key)
+        if changed:
+            self.pageSizesResolved.emit(changed)
+
+    def _on_loader_form_done(self, doc_id: int, has_fillable: bool) -> None:
+        self._fillable_pending.discard(doc_id)
+        if doc_id not in self._docs:
+            return
+        self._fillable_cache[doc_id] = bool(has_fillable)
+        self.fillableChecked.emit(doc_id, bool(has_fillable))
+
+    def _on_loader_forms_checked(self, doc_id: int, has_any_form: bool) -> None:
+        if doc_id not in self._docs:
+            return
+        self._has_forms_cache[doc_id] = bool(has_any_form)
+
+    def _on_loader_finished(self, doc_id: int) -> None:
+        self._pending_size_docs.pop(doc_id, None)
+        loader = self._loaders.pop(doc_id, None)
+        if loader is not None:
+            loader.wait(200)   # 线程已走到 finally，这里只是回收对象
 
     def open_image(self, path: str) -> tuple[DocInfo, list[PageRef]]:
         """把拖入的图片转成内存 PDF 页面并登记（kind="image"）。"""
@@ -295,7 +448,7 @@ class Model(QObject):
             return []
         # 带表单控件的文档：单页快照 insert_pdf 复制不了控件，撤销会把表单弄丢，
         # 所以改用整份文档快照（体积大一点，但控件/已填内容原样保留）。
-        has_forms = pdfcore.document_has_forms(doc)
+        has_forms = self._document_has_forms(ref.doc_id, doc)
         snap = self.snapshot_path("redact")
         try:
             if has_forms:
@@ -324,7 +477,7 @@ class Model(QObject):
         doc = self.doc_of(ref)
         if doc is None or not annotations:
             return 0
-        has_forms = pdfcore.document_has_forms(doc)
+        has_forms = self._document_has_forms(ref.doc_id, doc)
         snap = self.snapshot_path("annot")
         try:
             if has_forms:
@@ -351,7 +504,7 @@ class Model(QObject):
         doc = self.doc_of(ref)
         if doc is None or not signatures:
             return 0
-        has_forms = pdfcore.document_has_forms(doc)
+        has_forms = self._document_has_forms(ref.doc_id, doc)
         snap = self.snapshot_path("sign")
         try:
             if has_forms:
@@ -478,7 +631,7 @@ class Model(QObject):
         doc = self.doc_of(ref)
         if doc is None:
             return False
-        has_forms = pdfcore.document_has_forms(doc)
+        has_forms = self._document_has_forms(ref.doc_id, doc)
         snap = self.snapshot_path("crop")
         try:
             if has_forms:
@@ -525,12 +678,26 @@ class Model(QObject):
         for cache_key in [k for k in self._form_cache if k[0] == doc_id]:
             self._form_cache.pop(cache_key, None)
         self._fillable_cache.pop(doc_id, None)
+        self._has_forms_cache.pop(doc_id, None)
+
+    def _document_has_forms(self, doc_id: int, doc: fitz.Document) -> bool:
+        """文档里有没有表单控件；流式打开的文档复用后台扫描结果，避免同步全页扫描卡界面。"""
+        cached = self._has_forms_cache.get(doc_id)
+        if cached is not None:
+            return cached
+        result = pdfcore.document_has_forms(doc)
+        self._has_forms_cache[doc_id] = result
+        return result
 
     def has_fillable_fields(self) -> bool:
         """当前打开的文档里有没有可填写的表单字段（文本域 / 复选框）。"""
         for doc_id in list(self._docs):
             cached = self._fillable_cache.get(doc_id)
             if cached is None:
+                if doc_id in self._fillable_pending:
+                    # V7.8：这个文档正在后台扫描表单控件，先按“没有”处理，
+                    # 扫描完成会发 fillableChecked 信号让界面刷新一次按钮状态。
+                    continue
                 info = self._docs.get(doc_id)
                 cached = False
                 if info is not None:
@@ -687,7 +854,21 @@ class Model(QObject):
         return label
 
     # ------------------------------------------------------------------ #
+    def _cancel_loaders(self) -> None:
+        """停掉所有后台加载线程（关闭文档/退出前调用）。"""
+        loaders = list(self._loaders.values())
+        self._loaders.clear()
+        for loader in loaders:
+            loader.stop()
+        for loader in loaders:
+            if loader is QThread.currentThread():
+                continue
+            if not loader.wait(3000):
+                # 网络盘偶尔一次读卡住：保留引用防 QThread 运行中被析构，让它自己结束
+                self._retired_loaders.append(loader)
+
     def close_all(self) -> None:
+        self._cancel_loaders()
         for info in self._docs.values():
             pdfcore.close_quietly(info.doc)
         self._docs.clear()
@@ -696,6 +877,9 @@ class Model(QObject):
         self._versions.clear()
         self._form_cache.clear()
         self._fillable_cache.clear()
+        self._has_forms_cache.clear()
+        self._pending_size_docs.clear()
+        self._fillable_pending.clear()
         # 撤销栈里存的是已关闭文档的页引用/快照，留着会指向关掉的文档
         self._undo.clear()
         self._redo.clear()
