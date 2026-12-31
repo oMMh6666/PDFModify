@@ -174,6 +174,12 @@ def main() -> None:
           and "右键" in readme and "单独" in readme
           and "PDFModify-8.1.1-win64.zip" in readme
           and "PDFModify_V8.1.1" in readme)
+    check("README 定位为轻量级原文本修改 + 标注文字格式增强，去掉「不改文字」旧描述",
+          "轻量级 PDF 原文本修改" in readme and "标注文字格式增强" in readme
+          and "不删改原 PDF 内容" not in readme
+          and "不删除或改写原文字" not in readme
+          and "只加不删" not in readme
+          and "不编辑页面里已有的正文文字" not in readme)
     check("build.py 使用说明同步右键菜单「标注」入口",
           "右键选第一项「标注」" in build_src and "单独一栏" in build_src
           and "页面右键菜单第一项「标注」" in build_src)
