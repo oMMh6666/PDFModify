@@ -526,6 +526,66 @@ class Model(QObject):
         self.bump(ref.doc_id, ref.page_no)
         return count
 
+    def edit_text_block(self, ref: PageRef, block_index: int, new_text: str,
+                        expected_text: str | None = None) -> tuple[bool, str]:
+        """把一页的某个文本块替换为 new_text（原位写回原文本块的位置），可整步撤销。
+
+        返回 (是否改动, 给用户看的说明)；失败时文档回滚到编辑前状态，不留半改状态。
+        """
+        doc = self.doc_of(ref)
+        if doc is None:
+            return False, "文档已关闭"
+        has_forms = self._document_has_forms(ref.doc_id, doc)
+        snap = self.snapshot_path("text")
+        try:
+            if has_forms:
+                pdfcore.snapshot_document(doc, snap)
+            else:
+                pdfcore.snapshot_page(doc, ref.page_no, snap)
+        except pdfcore.PdfError as exc:
+            _LOG.warning("文本编辑快照失败: %s", exc)
+            snap = ""
+        try:
+            changed, message = pdfcore.replace_text_block(
+                doc, ref.page_no, block_index, new_text, expected_text=expected_text)
+        except Exception as exc:  # noqa: BLE001
+            if snap:
+                try:
+                    if has_forms:
+                        restored = pdfcore.open_document(snap)
+                        info = self._docs.get(ref.doc_id)
+                        if info is not None:
+                            old_doc = info.doc
+                            info.doc = restored
+                            pdfcore.close_quietly(old_doc)
+                        self._drop_form_cache(ref.doc_id)
+                    else:
+                        pdfcore.restore_page(doc, ref.page_no, snap)
+                    self.bump(ref.doc_id, ref.page_no)
+                except Exception as restore_exc:  # noqa: BLE001
+                    _LOG.warning("文本编辑失败后回滚失败 doc=%s page=%s: %s",
+                                 ref.doc_id, ref.page_no, restore_exc)
+                try:
+                    os.remove(snap)
+                except OSError:
+                    pass
+            return False, str(exc) or "编辑文本块失败"
+        if not changed:
+            if snap:
+                try:
+                    os.remove(snap)
+                except OSError:
+                    pass
+            return False, message
+        if snap:
+            if has_forms:
+                self._push_undo(("docform", [(ref.doc_id, (ref.page_no,), snap)], "编辑文字"))
+            else:
+                self._push_undo(("page", ref.doc_id, ref.page_no, snap, "编辑文字"))
+            self.historyChanged.emit()
+        self.bump(ref.doc_id, ref.page_no)
+        return True, message
+
     def apply_watermarks(self, refs: Iterable[PageRef], spec: dict) -> tuple[int, int]:
         """把文字水印叠加到指定页最上方（不改原内容），同步一次性完成，整步可撤销。
 

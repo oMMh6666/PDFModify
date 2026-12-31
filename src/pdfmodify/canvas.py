@@ -20,7 +20,7 @@ from typing import Iterable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen,
-                           QPixmap, QPolygonF, QTransform)
+                           QPixmap, QPolygonF, QTextCursor, QTransform)
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsProxyWidget, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsView, QLineEdit, QMenu, QPlainTextEdit)
 
@@ -101,6 +101,8 @@ class Canvas(QGraphicsView):
         # Alt 框选拖动中的选择框（视口坐标）
         self._text_marquee: dict | None = None
         self._hover_text: bool = False
+        # 文本块在位编辑（V8）：{"uid","block","span","editor","original","info","committing"}
+        self._text_edit: dict | None = None
         # 裁剪（V6.5）：当前页的保留区域（PageItem 本地显示坐标 pt）
         self.crop_uid: str = ""
         self._crop_rect: QRectF | None = None
@@ -237,6 +239,7 @@ class Canvas(QGraphicsView):
     # 构建与布局
     # ------------------------------------------------------------------ #
     def rebuild(self) -> None:
+        self._cancel_text_edit()
         self._clear_text_selection()
         old = self.items
         self.items = {}
@@ -302,6 +305,7 @@ class Canvas(QGraphicsView):
         self.viewport().update()
 
     def relayout(self) -> None:
+        self._cancel_text_edit()
         pages = self.model.pages
         if not pages:
             self._vis = []
@@ -578,6 +582,7 @@ class Canvas(QGraphicsView):
     def _on_scroll(self, _value: int) -> None:
         self._vis = None
         self._schedule_render(30)
+        self._reposition_text_edit()
         self.viewport().update()
 
     def _schedule_render(self, delay: int = 0) -> None:
@@ -724,6 +729,10 @@ class Canvas(QGraphicsView):
 
     def _on_content_changed(self, doc_id: int, page_no: int) -> None:
         self.cache.drop_page(doc_id, page_no)
+        if self._text_edit is not None:
+            edit_ref = self.model.find(self._text_edit.get("uid", ""))
+            if edit_ref is not None and (edit_ref.doc_id, edit_ref.page_no) == (doc_id, page_no):
+                self._cancel_text_edit()
         sel = self._text_sel
         if sel is not None:
             ref = self.model.find(sel.get("uid", ""))
@@ -762,6 +771,10 @@ class Canvas(QGraphicsView):
             return
         for doc_id, page_no in changed:
             self.cache.drop_page(doc_id, page_no)
+        if self._text_edit is not None:
+            edit_ref = self.model.find(self._text_edit.get("uid", ""))
+            if edit_ref is not None and (edit_ref.doc_id, edit_ref.page_no) in changed:
+                self._cancel_text_edit()
         sel = self._text_sel
         if sel is not None:
             ref = self.model.find(sel.get("uid", ""))
@@ -1047,6 +1060,281 @@ class Canvas(QGraphicsView):
         if marquee is not None:
             self.viewport().update()
 
+    # ------------------------------------------------------------------ #
+    # 文本块在位编辑（V8）：右键选中文字 →「编辑」→ 在原文本块上直接改字
+    # ------------------------------------------------------------------ #
+    def text_edit_blocked_reason(self) -> str:
+        """当前是否被未应用的标注/签名挡住（工具不穿插）。空串表示不挡。"""
+        if self.annotation_count() > 0:
+            return "还有未应用的标注：请先点「应用标注」或「清除标注」，再编辑文字"
+        if self.signature_count() > 0:
+            return "还有未应用的签名：请先点「应用签名」或「清除签名」，再编辑文字"
+        return ""
+
+    def _text_edit_block_selection(self) -> tuple[str, int, tuple[int, int],
+                                                list[tuple[int, int]]] | None:
+        """当前文字选区（全部或部分）是否落在同一个文本块内；是则返回
+        (uid, block, 块内字符范围, 选中的若干字符范围)。"""
+        if self.mode != "browse":
+            return None
+        if self._text_objects:
+            if len(self._text_objects) != 1:
+                return None
+            uid, ranges = next(iter(self._text_objects.items()))
+            if not ranges or uid not in self.items:
+                return None
+            ranges = [(int(a), int(b)) for a, b in ranges if int(b) >= int(a)]
+            if not ranges:
+                return None
+        else:
+            sel = self._text_sel
+            if not sel or sel.get("uid") not in self.items:
+                return None
+            uid = str(sel.get("uid", ""))
+            a, b = int(sel.get("anchor", 0)), int(sel.get("head", 0))
+            if a > b:
+                a, b = b, a
+            if a < 0 or b < 0:
+                return None
+            ranges = [(a, b)]
+        page = self.items[uid]
+        layout = self._text_layout_for(page.ref)
+        if layout.is_empty():
+            return None
+        blocks: set[int] = set()
+        for a, b in ranges:
+            lo, hi = layout.clamp_range(a, b)
+            for idx in range(lo, hi + 1):
+                blocks.add(int(layout.chars[idx].block))
+        if len(blocks) != 1:
+            return None
+        block = next(iter(blocks))
+        span = layout.blocks.get(block)
+        if span is None:
+            return None
+        return uid, int(block), (int(span[0]), int(span[1])), ranges
+
+    def _block_selection_offsets(self, layout: PageTextLayout, span: tuple[int, int],
+                                 ranges: list[tuple[int, int]], block_text: str) -> tuple[int, int]:
+        """把选中的字符范围换算成编辑框文本（UTF-16 偏移）里的区间，用于打开时先选中。"""
+        s0, s1 = span
+        start_off: int | None = None
+        end_off: int | None = None
+        off = 0
+        prev_line: int | None = None
+        for idx in range(max(0, s0), min(len(layout.chars) - 1, s1) + 1):
+            char = layout.chars[idx]
+            if prev_line is not None and char.line != prev_line:
+                off += 1  # selected_text 跨行插入的 \n
+            prev_line = char.line
+            units = len(char.ch.encode("utf-16-le")) // 2 if char.ch else 0
+            c_start, c_end = off, off + units
+            for a, b in ranges:
+                if a <= idx <= b:
+                    if start_off is None or c_start < start_off:
+                        start_off = c_start
+                    if end_off is None or c_end > end_off:
+                        end_off = c_end
+            off = c_end
+        total = len(block_text.encode("utf-16-le")) // 2
+        if start_off is None or end_off is None or end_off <= start_off:
+            return 0, 0
+        return max(0, min(start_off, total)), max(0, min(end_off, total))
+
+    def text_edit_active(self) -> bool:
+        return self._text_edit is not None
+
+    def begin_text_edit(self) -> bool:
+        """在当前文字选区所在的文本块上打开原位编辑框（右键菜单「编辑」的落点）。"""
+        if self.mode != "browse":
+            return False
+        if self._text_edit is not None:
+            self._commit_text_edit()
+        target = self._text_edit_block_selection()
+        if target is None:
+            self.statusMessage.emit("请先在同一个文本块内选中文字（全部或部分），再右键选择「编辑」")
+            return False
+        blocked = self.text_edit_blocked_reason()
+        if blocked:
+            self.statusMessage.emit(blocked)
+            return False
+        uid, block, span, ranges = target
+        page = self.items.get(uid)
+        ref = self.model.find(uid)
+        doc = self.model.doc_of(ref) if ref is not None else None
+        if page is None or ref is None or doc is None:
+            self.statusMessage.emit("文档已关闭")
+            return False
+        layout = self._text_layout_for(ref)
+        if layout.is_empty():
+            return False
+        try:
+            info = pdfcore.text_block_info(doc, ref.page_no, block)
+        except pdfcore.PdfError as exc:
+            self.statusMessage.emit(str(exc))
+            return False
+        text0 = layout.block_text(span[0])
+        if not text0:
+            self.statusMessage.emit("这个文本块没有可编辑的文字")
+            return False
+
+        # 文本块在页面上的显示外接框（页面本地显示坐标 pt）→ 视口坐标
+        rect: QRectF | None = None
+        for idx in range(max(0, span[0]), min(len(layout.chars) - 1, span[1]) + 1):
+            r = QRectF(layout.chars[idx].rect)
+            rect = r if rect is None else rect.united(r)
+        if rect is None:
+            return False
+        p_tl = self.mapFromScene(page.mapToScene(rect.topLeft()))
+        p_br = self.mapFromScene(page.mapToScene(rect.bottomRight()))
+        view_rect = QRectF(QPointF(p_tl), QPointF(p_br)).normalized()
+        zoom = max(0.05, float(self.zoom))
+        pixel_size = int(round(float(info.font_size) * zoom))
+        pixel_size = max(11, min(48, pixel_size))
+
+        editor = QPlainTextEdit(self.viewport())
+        font = QFont("Microsoft YaHei")
+        font.setPixelSize(pixel_size)
+        editor.setFont(font)
+        color_int = int(info.color_int)
+        color_name = "#{:02X}{:02X}{:02X}".format(
+            (color_int >> 16) & 255, (color_int >> 8) & 255, color_int & 255)
+        editor.setStyleSheet(
+            "QPlainTextEdit { background-color: #FFFFFF; border: 1.5px solid #2F7BF6;"
+            f" border-radius: 3px; padding: 2px 4px; color: {color_name};"
+            f" font-size: {pixel_size}px; selection-background-color: #9CC3FF;"
+            " selection-color: #111111; }"
+        )
+        editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        editor.setPlainText(text0)
+        sel_a, sel_b = self._block_selection_offsets(layout, span, ranges, text0)
+        if sel_b > sel_a:
+            cursor = editor.textCursor()
+            cursor.setPosition(sel_a)
+            cursor.setPosition(sel_b, QTextCursor.KeepAnchor)
+            editor.setTextCursor(cursor)
+        editor.setToolTip(
+            "直接修改这个文本块：Ctrl+Enter 应用，Esc 取消；点击别处也会应用。\n"
+            "清空全部文字后按 Ctrl+Enter 可删除整块文字；编辑后整块按原字号/颜色/字体风格重新排版。")
+
+        vw = max(120, self.viewport().width())
+        vh = max(80, self.viewport().height())
+        width = int(round(max(view_rect.width(), 240.0)))
+        width = max(160, min(width, vw - 8))
+        line_count = max(1, editor.document().blockCount())
+        line_spacing = QFontMetricsF(font).lineSpacing()
+        height = int(round(line_count * line_spacing + 18))
+        height = max(32, min(height, vh - 8))
+        editor.setFixedSize(width, height)
+        vx = int(round(view_rect.left())) - 3
+        vy = int(round(view_rect.top())) - 3
+        vx = max(4, min(vx, max(4, vw - width - 4)))
+        vy = max(4, min(vy, max(4, vh - height - 4)))
+        editor.move(vx, vy)
+        editor.installEventFilter(self)
+        editor.show()
+        editor.raise_()
+        editor.setFocus(Qt.OtherFocusReason)
+        self._text_edit = {
+            "uid": uid, "block": block, "span": span, "editor": editor,
+            "original": text0, "info": info, "committing": False,
+            "local_rect": QRectF(rect),
+        }
+        self.statusMessage.emit(
+            "正在编辑文本块：直接改字，Ctrl+Enter 应用，Esc 取消（清空全部文字后 Ctrl+Enter 删除整块）")
+        return True
+
+    def _reposition_text_edit(self) -> None:
+        """滚动页面后把编辑框跟着原文本块移动（不改变编辑框尺寸）。"""
+        state = self._text_edit
+        if state is None or state.get("committing"):
+            return
+        editor = state.get("editor")
+        page = self.items.get(str(state.get("uid", "")))
+        local_rect = state.get("local_rect")
+        if editor is None:
+            return
+        if page is None or local_rect is None:
+            self._cancel_text_edit()
+            return
+        p_tl = self.mapFromScene(page.mapToScene(local_rect.topLeft()))
+        p_br = self.mapFromScene(page.mapToScene(local_rect.bottomRight()))
+        view_rect = QRectF(QPointF(p_tl), QPointF(p_br)).normalized()
+        vw = max(120, self.viewport().width())
+        vh = max(80, self.viewport().height())
+        w, h = editor.width(), editor.height()
+        vx = int(round(view_rect.left())) - 3
+        vy = int(round(view_rect.top())) - 3
+        vx = max(4, min(vx, max(4, vw - w - 4)))
+        vy = max(4, min(vy, max(4, vh - h - 4)))
+        editor.move(vx, vy)
+
+    def _commit_text_edit(self, editor_only=None, *, cancel_if_empty: bool = False) -> None:
+        """应用文本块编辑并关闭编辑框。cancel_if_empty：点别处失焦时若清空成空白则视为取消。"""
+        state = self._text_edit
+        if state is None:
+            return
+        if editor_only is not None and editor_only is not state.get("editor"):
+            return
+        if state.get("committing"):
+            return
+        editor = state.get("editor")
+        text = editor.toPlainText() if editor is not None else ""
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        original = str(state.get("original", ""))
+        changed = text != original
+        if cancel_if_empty and changed and not text.strip():
+            self._cancel_text_edit()
+            self.statusMessage.emit("文本为空，已取消本次编辑（要删除整块文字请按 Ctrl+Enter 应用）")
+            return
+        state["committing"] = True
+        self._text_edit = None
+        if editor is not None:
+            try:
+                editor.removeEventFilter(self)
+            except Exception:  # noqa: BLE001
+                pass
+            editor.hide()
+            editor.deleteLater()
+        uid = str(state.get("uid", ""))
+        block = int(state.get("block", -1))
+        self.setFocus(Qt.MouseFocusReason)
+        self.viewport().update()
+        if not changed:
+            return
+        ref = self.model.find(uid)
+        if ref is None:
+            self.statusMessage.emit("页面已关闭，本次编辑未应用")
+            return
+        ok, message = self.model.edit_text_block(ref, block, text, original)
+        if message:
+            self.statusMessage.emit(message)
+        if ok:
+            self._clear_text_selection()
+
+    def _cancel_text_edit(self) -> None:
+        """放弃当前文本块编辑（不改 PDF），移除编辑框。"""
+        state = self._text_edit
+        if state is None:
+            return
+        self._text_edit = None
+        editor = state.get("editor")
+        if editor is not None:
+            try:
+                editor.removeEventFilter(self)
+            except Exception:  # noqa: BLE001
+                pass
+            editor.hide()
+            editor.deleteLater()
+        self.viewport().update()
+
+    def commit_text_edit_if_any(self) -> None:
+        """如果文本块编辑框正开着，先应用再继续（保存等主流程入口调用）。"""
+        if self._text_edit is not None:
+            self._commit_text_edit()
+
     def _begin_text_selection(self, page: PageItem, index: int, pos: QPoint,
                               extend: bool = False) -> None:
         """在字符 index 上按下左键：开始新的文字选区（Shift 可延长原有选区）。"""
@@ -1207,6 +1495,19 @@ class Canvas(QGraphicsView):
         act_copy = menu.addAction("复制")
         act_copy.setShortcut(QKeySequence.Copy)
         act_copy.setEnabled(has_sel)
+        # V8：选中文本块内全部或部分文字后，右键「编辑」→ 原位编辑整个文本块
+        act_edit = menu.addAction("编辑")
+        edit_target = self._text_edit_block_selection()
+        edit_blocked = self.text_edit_blocked_reason()
+        if edit_target is None:
+            act_edit.setEnabled(False)
+            act_edit.setToolTip("先在同一个文本块内选中文字（全部或部分），再右键点「编辑」")
+        elif edit_blocked:
+            act_edit.setEnabled(False)
+            act_edit.setToolTip(edit_blocked)
+        else:
+            act_edit.setEnabled(True)
+            act_edit.setToolTip("在位编辑选中文字所在的文本块：可删改或增加文字，Ctrl+Enter 应用，Esc 取消")
         act_all = menu.addAction("全选本页文字")
         act_all.setEnabled(bool(layout is not None and not layout.is_empty()))
         act_clear = menu.addAction("取消选择")
@@ -1234,7 +1535,7 @@ class Canvas(QGraphicsView):
                 sig_items.append((sub, path))
             act_sig.setMenu(sig_menu)
             act_sig.setToolTip(f"选择要置入的签名（共 {len(sig_paths)} 张）")
-        actions = {"copy": act_copy, "all": act_all, "clear": act_clear,
+        actions = {"copy": act_copy, "edit": act_edit, "all": act_all, "clear": act_clear,
                    "signature": act_sig, "signature_menu": sig_menu,
                    "signature_items": sig_items, "uid": uid}
         return menu, actions
@@ -1245,6 +1546,8 @@ class Canvas(QGraphicsView):
             return
         if chosen is actions.get("copy"):
             self.copy_selected_text()
+        elif chosen is actions.get("edit"):
+            self.begin_text_edit()
         elif chosen is actions.get("all") and actions.get("uid"):
             self.select_all_text_on_page(actions["uid"])
         elif chosen is actions.get("clear"):
@@ -1271,6 +1574,11 @@ class Canvas(QGraphicsView):
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         if self.mode != "browse":
             super().contextMenuEvent(event)
+            return
+        if self._text_edit is not None:
+            # 编辑框打开时右键：先按失焦规则结束这次编辑，不弹新菜单
+            self._commit_text_edit(cancel_if_empty=True)
+            event.accept()
             return
         pos = event.pos()
         menu, actions = self.build_browse_context_menu(pos)
@@ -2245,6 +2553,8 @@ class Canvas(QGraphicsView):
     # 模式
     # ------------------------------------------------------------------ #
     def set_mode(self, mode: str, focus_uid: str | None = None) -> None:
+        if mode != self.mode:
+            self._cancel_text_edit()
         if mode == self.mode:
             if mode == "redact" and focus_uid:
                 self.current_uid = focus_uid
@@ -2879,6 +3189,18 @@ class Canvas(QGraphicsView):
         return False
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if self._text_edit is not None and obj is self._text_edit.get("editor"):
+            if event.type() == QEvent.KeyPress:
+                if event.key() == Qt.Key_Escape:
+                    self._cancel_text_edit()
+                    self.setFocus(Qt.OtherFocusReason)
+                    return True
+                if (event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                        and bool(event.modifiers() & Qt.ControlModifier)):
+                    self._commit_text_edit(obj)
+                    return True
+            if event.type() == QEvent.FocusOut:
+                QTimer.singleShot(0, lambda e=obj: self._commit_text_edit(e, cancel_if_empty=True))
         if self._annot_text is not None and obj is self._annot_text.get("editor"):
             if event.type() == QEvent.KeyPress:
                 if event.key() == Qt.Key_Escape:
@@ -3070,6 +3392,11 @@ class Canvas(QGraphicsView):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
+        if self._text_edit is not None:
+            # 点击编辑框以外的地方：按失焦规则应用本次文本编辑（空白则取消），这一次点击不再选字/拖页
+            self._commit_text_edit(cancel_if_empty=True)
+            event.accept()
+            return
         if event.button() == Qt.MiddleButton:
             self._panning = pos
             self._hover_check = None
@@ -3803,6 +4130,9 @@ class Canvas(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
+        if self._text_edit is not None:
+            # 滚轮要滚动/缩放页面了：先把当前文本编辑按失焦规则结束，避免编辑框停在旧位置
+            self._commit_text_edit(cancel_if_empty=True)
         ctrl = bool(event.modifiers() & Qt.ControlModifier)
         if ctrl or self.plain_wheel_zoom_enabled:
             delta = event.angleDelta().y() or event.angleDelta().x()
@@ -4001,6 +4331,17 @@ class Canvas(QGraphicsView):
     # 键盘
     # ------------------------------------------------------------------ #
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._text_edit is not None:
+            # 编辑框正常拿焦点，这里只兜底编辑框失焦时的按键
+            if event.key() == Qt.Key_Escape:
+                self._cancel_text_edit()
+                event.accept()
+                return
+            if (event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                    and bool(event.modifiers() & Qt.ControlModifier)):
+                self._commit_text_edit()
+                event.accept()
+                return
         # V6.1：浏览模式下 Ctrl+C / Ctrl+Insert 复制选中的页面文字（仅纯文本）
         if (self.mode == "browse" and event.key() in (Qt.Key_C, Qt.Key_Insert)
                 and (event.modifiers() & Qt.ControlModifier)):

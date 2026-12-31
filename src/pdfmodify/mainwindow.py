@@ -2783,6 +2783,8 @@ class MainWindow(QMainWindow):
     def save_as(self) -> None:
         if not self.model.pages:
             return
+        # V8：文本块编辑框还开着时先应用（Ctrl+S 不会抢焦点触发失焦提交）
+        self.canvas.commit_text_edit_if_any()
         # 正在填写表单时按 Ctrl+S：先把改过的字段写进 PDF（写不进就中止保存，避免静默丢内容）
         if self.canvas.mode == "form":
             if self.canvas.form_pending_count() > 0:
@@ -2903,7 +2905,7 @@ class MainWindow(QMainWindow):
         repo_url = "https://github.com/oMMh6666/PDFModify"
         html = (
             f"<b>{APP_NAME} {__version__}</b><br>"
-            "高效 PDF 修改工具：拖页排序、旋转、标记密文涂黑、填写表单、拼版、拆分页面、打印（带预览）、加密。<br><br>"
+            "高效 PDF 修改工具：拖页排序、旋转、标记密文涂黑、填写表单、文本块在位编辑、拼版、拆分页面、打印（带预览）、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "开源协议：<b>MIT License</b>（详见仓库 LICENSE）<br>"

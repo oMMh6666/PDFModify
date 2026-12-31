@@ -1691,6 +1691,545 @@ def apply_watermark_pages(doc: fitz.Document, page_nos: Sequence[int], spec: dic
 
 
 # --------------------------------------------------------------------------- #
+# 文本块在位编辑（V8）：删掉原文本块的文字，再按原位/原样式写回新文字
+# --------------------------------------------------------------------------- #
+# 实测结论（配合现有坐标体系）：
+# 1. get_text("rawdict") 的坐标是「未旋转内容坐标」，原点在**当前 CropBox 左上角**；
+#    页面 /Rotate 不影响它。add_redact_annot / insert_text 在展开 CropBox 到 MediaBox 后
+#    需要的是「未旋转内容绝对坐标」（相对 MediaBox 左上角），即 raw + CropBox 偏移，
+#    与 redact_region 的 visual_to_content_rect 口径一致。
+# 2. apply_redactions 用 images=NONE、graphics=NONE、text=REMOVE 时只移除文字，
+#    页面里的图片、矢量图形原样保留；fill=False 不会画白底块。
+# 3. 每个 span 一个擦除矩形（不是整块外接框）：同一条基线上的相邻分栏/不同块不会被误删。
+# 4. 自带中文字形的新文字用 fontTools 裁子集后作为新字体资源嵌入；纯拉丁文字且原字体是
+#    Helvetica / Times / Courier 等标准字体时直接用内置 base-14 别名，外观一致且不增大文件。
+
+_TEXT_EDIT_FONT_SANS = (
+    r"C:\Windows\Fonts\msyh.ttc",     # 微软雅黑
+    r"C:\Windows\Fonts\simhei.ttf",   # 黑体
+    r"C:\Windows\Fonts\Deng.ttf",     # 等线
+    r"C:\Windows\Fonts\simsun.ttc",
+)
+_TEXT_EDIT_FONT_SERIF = (
+    r"C:\Windows\Fonts\simsun.ttc",   # 宋体
+    r"C:\Windows\Fonts\simfang.ttf",  # 仿宋
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+)
+_TEXT_EDIT_FONT_BOLD = (
+    r"C:\Windows\Fonts\msyhbd.ttc",   # 微软雅黑 Bold
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\Dengb.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simsun.ttc",
+)
+_TEXT_EDIT_FONT_MONO = (
+    r"C:\Windows\Fonts\consola.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+)
+# 原字体名里出现这些关键词时，认为它的拉丁字形接近对应 base-14 标准字体，可直接用内置字体
+_TEXT_EDIT_BASE14_HINTS = (
+    "helvetica", "helv", "arial", "times", "courier", "calibri", "segoe", "carlito",
+    "caladea", "verdana", "tahoma", "trebuchet", "georgia", "liberationsans",
+    "liberationserif", "nimbus", "freesans", "freeserif",
+)
+
+
+@dataclass
+class TextBlockInfo:
+    """一个可编辑文本块（MuPDF 文本对象）的原样信息，坐标均为未旋转内容坐标（当前 CropBox 原点）。"""
+    block_index: int
+    text: str                       # 按行拼接的原文（行间 \\n）
+    bbox: "fitz.Rect"
+    lines: list                     # [{text, bbox, origin:(x,y), width}]
+    redact_rects: list              # 每段文字一个擦除矩形（span bbox）
+    font_name: str
+    font_size: float
+    color: tuple
+    color_int: int
+    flags: int
+    horizontal: bool
+
+
+def _squash_text(text: str) -> str:
+    """比较文本块是否还是原来那块时用：忽略空白差异。"""
+    return "".join(str(text).split())
+
+
+def _read_text_block_info(page: "fitz.Page", block_index: int) -> TextBlockInfo | None:
+    """读取指定 rawdict 文本块的原始信息；块不存在/不是文字块返回 None。"""
+    try:
+        block_index = int(block_index)
+    except (TypeError, ValueError):
+        return None
+    try:
+        raw = page.get_text("rawdict")
+    except Exception:  # noqa: BLE001
+        return None
+    blocks = raw.get("blocks", [])
+    if not (0 <= block_index < len(blocks)):
+        return None
+    block = blocks[block_index]
+    if block.get("type", 0) != 0:
+        return None
+    lines: list[dict] = []
+    redact_rects: list = []
+    style_weight: dict[tuple, int] = {}
+    text_lines: list[str] = []
+    horizontal = True
+    min_x = min_y = 1e30
+    max_x = max_y = -1e30
+    for line in block.get("lines", []):
+        direction = line.get("dir", (1.0, 0.0)) or (1.0, 0.0)
+        # 只支持从左到右的横排；竖排 / 反向文字拒绝编辑（保持原样不动）
+        if float(direction[0]) < 0.9:
+            horizontal = False
+        spans = line.get("spans", []) or []
+        span_texts: list[str] = []
+        for span in spans:
+            chars = span.get("chars", []) or []
+            if not chars:
+                continue
+            span_text = "".join(str(c.get("c", "")) for c in chars)
+            for c in chars:
+                if c.get("c", "") in ("\n", "\r", "\x00"):
+                    continue
+            span_texts.append(span_text)
+            bbox = span.get("bbox")
+            r = None
+            if bbox and len(bbox) == 4:
+                r = fitz.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                if r.x1 > r.x0 and r.y1 > r.y0:
+                    redact_rects.append(r)
+            if r is not None:
+                min_x = min(min_x, r.x0); max_x = max(max_x, r.x1)
+                min_y = min(min_y, r.y0); max_y = max(max_y, r.y1)
+            key = (str(span.get("font", "")), float(span.get("size", 0.0) or 0.0),
+                   int(span.get("color", 0) or 0), int(span.get("flags", 0) or 0))
+            weight = sum(1 for c in chars if not str(c.get("c", "")).isspace())
+            style_weight[key] = style_weight.get(key, 0) + max(1, weight)
+        line_text = "".join(span_texts)
+        text_lines.append(line_text)
+        if not spans:
+            continue
+        first = spans[0]
+        origin = first.get("origin")
+        if origin and len(origin) == 2:
+            ox, oy = float(origin[0]), float(origin[1])
+        else:
+            lb = line.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+            ox, oy = float(lb[0]), float(lb[3])
+        lb = line.get("bbox")
+        if lb and len(lb) == 4:
+            line_bbox = fitz.Rect(float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3]))
+        else:
+            line_bbox = fitz.Rect(min_x, min_y, max_x, max_y)
+        lines.append({"text": line_text, "bbox": line_bbox, "origin": (ox, oy),
+                      "width": max(0.0, line_bbox.width)})
+    if not lines or not style_weight:
+        return None
+    if max_x <= min_x or max_y <= min_y:
+        return None
+    best_key = max(style_weight, key=lambda k: style_weight[k])
+    font_name, font_size, color_int, flags = best_key
+    if font_size <= 0.0:
+        font_size = 10.0
+    color = (
+        ((color_int >> 16) & 255) / 255.0,
+        ((color_int >> 8) & 255) / 255.0,
+        (color_int & 255) / 255.0,
+    )
+    return TextBlockInfo(
+        block_index=block_index,
+        text="\n".join(text_lines),
+        bbox=fitz.Rect(min_x, min_y, max_x, max_y),
+        lines=lines,
+        redact_rects=redact_rects,
+        font_name=font_name,
+        font_size=float(font_size),
+        color=color,
+        color_int=int(color_int),
+        flags=int(flags),
+        horizontal=horizontal,
+    )
+
+
+def text_block_info(doc: fitz.Document, page_no: int, block_index: int) -> TextBlockInfo:
+    """取一个文本块的原样信息（给界面显示编辑框样式 / 校验用），失败抛 PdfError。"""
+    if not doc_is_open(doc):
+        raise PdfError("文档已关闭")
+    if not (0 <= page_no < doc.page_count):
+        raise PdfError(f"页号越界：{page_no}")
+    info = _read_text_block_info(doc.load_page(page_no), block_index)
+    if info is None:
+        raise PdfError("找不到对应的文本块，请重新选择文字")
+    if not info.horizontal:
+        raise PdfError("只支持编辑横排文字块（竖排或反向文字不能在位编辑）")
+    return info
+
+
+def _base14_alias_for_edit(font_name: str, flags: int) -> str:
+    """按原字体名与样式标志选一个内置 base-14 字体别名。"""
+    name = (font_name or "").strip().lower()
+    if "+" in name:
+        name = name.split("+", 1)[1]
+    mono = bool(flags & 8) or any(k in name for k in ("courier", "consol", "mono", "menlo"))
+    serif = bool(flags & 4) or any(k in name for k in ("times", "serif", "georgia", "cambria", "roman"))
+    italic = bool(flags & 2) or any(k in name for k in ("italic", "oblique"))
+    bold = bool(flags & 16) or any(k in name for k in ("bold", "black", "heavy", "demi"))
+    if mono:
+        return {(False, False): "cour", (True, False): "cobo",
+                (False, True): "coit", (True, True): "cobi"}[(bold, italic)]
+    if serif:
+        return {(False, False): "tiro", (True, False): "tibo",
+                (False, True): "tiit", (True, True): "tibi"}[(bold, italic)]
+    return {(False, False): "helv", (True, False): "hebo",
+            (False, True): "heit", (True, True): "hebi"}[(bold, italic)]
+
+
+def _edit_font_candidates(font_name: str, flags: int) -> tuple:
+    name = (font_name or "").strip().lower()
+    if "+" in name:
+        name = name.split("+", 1)[1]
+    if (flags & 8) or any(k in name for k in ("courier", "consol", "mono", "menlo")):
+        return _TEXT_EDIT_FONT_MONO
+    if (flags & 4) or any(k in name for k in ("simsun", "song", "serif", "ming", "fang", "kai",
+                                               "times", "georgia", "cambria")):
+        return _TEXT_EDIT_FONT_SERIF
+    if "heiti" in name or "simhei" in name:
+        return (r"C:\Windows\Fonts\simhei.ttf",) + _TEXT_EDIT_FONT_SANS
+    if (flags & 16) or any(k in name for k in ("bold", "black", "heavy", "demi")):
+        return _TEXT_EDIT_FONT_BOLD
+    return _TEXT_EDIT_FONT_SANS
+
+
+def _prepare_edit_font(font_name: str, flags: int, text: str
+                       ) -> tuple[str, str, str, "fitz.Font", str]:
+    """为新文字准备字体，返回 (kind, alias, fontfile, measure_font, tmp_path)。
+
+    kind="base14" 时 alias 是内置字体别名（helv/tiro/cour…），fontfile 为空；
+    kind="file" 时 fontfile 是裁好的字体子集临时文件，由调用方在用完后删除 tmp_path。
+    纯拉丁（Latin-1）文字且原字体是标准西文字体时直接用 base-14，外观一致、不增大文件。
+    """
+    clean_name = (font_name or "").strip().lower()
+    if "+" in clean_name:
+        clean_name = clean_name.split("+", 1)[1]
+    is_latin1 = all(ord(ch) <= 0xFF for ch in text)
+    if is_latin1 and any(h in clean_name for h in _TEXT_EDIT_BASE14_HINTS):
+        alias = _base14_alias_for_edit(font_name, flags)
+        try:
+            measure = fitz.Font(alias)
+            return "base14", alias, "", measure, ""
+        except Exception:  # noqa: BLE001
+            pass
+
+    need = {ord(ch) for ch in text if ch not in "\n\r\t" and ord(ch) >= 32}
+    need.add(ord("?"))
+    best: tuple[int, str] | None = None
+    for path in _edit_font_candidates(font_name, flags):
+        if not os.path.isfile(path):
+            continue
+        try:
+            probe = fitz.Font(fontfile=path)
+            missing = sum(1 for u in need if not probe.has_glyph(u))
+        except Exception:  # noqa: BLE001
+            continue
+        if best is None or missing < best[0]:
+            best = (missing, path)
+        if missing == 0:
+            break
+    if best is not None:
+        tmp_path = os.path.join(
+            paths.cache_dir(), f"txtfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+        try:
+            if _subset_font_file(best[1], need, tmp_path):
+                measure = fitz.Font(fontfile=tmp_path)
+                return "file", "", tmp_path, measure, tmp_path
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("文本编辑字体子集加载失败：%s", exc)
+        try:
+            if os.path.isfile(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+    # 兜底：PyMuPDF 自带 CJK 字体（整字库），写成临时字体文件再用
+    try:
+        fallback = fitz.Font("cjk")
+        tmp_path = os.path.join(
+            paths.cache_dir(), f"txtfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+        with open(tmp_path, "wb") as fh:
+            fh.write(fallback.buffer)
+        if os.path.getsize(tmp_path) > 0:
+            return "file", "", tmp_path, fallback, tmp_path
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("文本编辑兜底 CJK 字体准备失败：%s", exc)
+    alias = "helv"
+    try:
+        measure = fitz.Font(alias)
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"找不到可用的编辑字体：{exc}") from exc
+    return "base14", alias, "", measure, ""
+
+
+def _wrap_edit_line(text: str, font: "fitz.Font", fontsize: float, max_width: float) -> list[str]:
+    """把一行文字按最大宽度折成多行（英文尽量整词换行，超长词/中文逐字折）。"""
+    def measure(s: str) -> float:
+        try:
+            return float(font.text_length(s, fontsize=fontsize))
+        except Exception:  # noqa: BLE001
+            return len(s) * fontsize
+
+    if not text:
+        return [""]
+    if max_width <= 0.0 or measure(text) <= max_width:
+        return [text]
+    tokens = re.findall(
+        r"[A-Za-z0-9_\-'\".,;:!?/()\[\]{}@#%&+=<>]+|\s+|.", text)
+    out: list[str] = []
+    cur = ""
+    for tok in tokens:
+        if tok.isspace():
+            if cur:
+                cur += tok
+            continue
+        if measure(cur + tok) <= max_width:
+            cur += tok
+            continue
+        if cur.strip():
+            # 折行处保留词后的空格，避免重新提取文字时两个词黏在一起
+            out.append(cur)
+        cur = ""
+        if measure(tok) <= max_width:
+            cur = tok
+        else:
+            for ch in tok:
+                if cur and measure(cur + ch) > max_width:
+                    out.append(cur)
+                    cur = ch
+                else:
+                    cur += ch
+    if cur.strip() or not out:
+        out.append(cur.rstrip())
+    return out
+
+
+def _unique_edit_font_res(page: "fitz.Page") -> str:
+    used = set()
+    try:
+        for font in page.get_fonts(full=True):
+            if len(font) > 4:
+                used.add(str(font[4]))
+    except Exception:  # noqa: BLE001
+        pass
+    for i in range(1000):
+        name = f"PMFTE{i}"
+        if name not in used:
+            return name
+    return "PMFTE999"
+
+
+def replace_text_block(doc: fitz.Document, page_no: int, block_index: int, new_text: str,
+                       *, expected_text: str | None = None) -> tuple[bool, str]:
+    """把一页里指定的文本块替换成 new_text（原位、原字号、原颜色、原字体风格）。
+
+    - new_text 为空字符串：删掉整个文本块的文字，不写回任何内容。
+    - expected_text（原块文字）给出时先核对，页面内容变了就拒绝，避免块序号错位改错块。
+    - 只移除这个文本块自己的文字，页面里的图片/矢量图形/其它文字/表单控件原样保留。
+    返回 (是否改动, 给用户看的说明)；无法编辑时抛 PdfError。
+    """
+    if not doc_is_open(doc):
+        raise PdfError("文档已关闭")
+    if not (0 <= page_no < doc.page_count):
+        raise PdfError(f"页号越界：{page_no}")
+    page = doc.load_page(page_no)
+    info = _read_text_block_info(page, block_index)
+    if info is None:
+        raise PdfError("找不到对应的文本块，请重新选择文字")
+    if not info.horizontal:
+        raise PdfError("只支持编辑横排文字块（竖排或反向文字不能在位编辑）")
+    if expected_text is not None and _squash_text(expected_text) != _squash_text(info.text):
+        raise PdfError("页面文字已经发生变化，请重新选择文本块")
+
+    new_text = "" if new_text is None else str(new_text)
+    new_text = new_text.replace("\r\n", "\n").replace("\r", "\n")
+    if new_text == info.text:
+        return False, "文本没有变化"
+
+    crop = _page_cropbox_abs(page)
+    ox, oy = float(crop.x0), float(crop.y0)
+    size = max(1.0, float(info.font_size))
+    orig = info.lines
+    orig_x = [float(ln["origin"][0]) for ln in orig]
+    orig_y = [float(ln["origin"][1]) for ln in orig]
+    orig_x1 = [float(ln["bbox"].x1) for ln in orig]
+    orig_w = [max(0.0, float(ln["bbox"].width)) for ln in orig]
+
+    # ---- 对齐方式：多行共享左边缘=左对齐；右边缘齐=右对齐；中线齐=居中 ----
+    def spread(vals: list[float]) -> float:
+        return (max(vals) - min(vals)) if vals else 0.0
+
+    tol = max(1.0, size * 0.3)
+    align = "left"
+    anchor_x = orig_x[0] if orig_x else 0.0
+    if len(orig) >= 2 and spread(orig_x) > tol:
+        if spread(orig_x1) <= tol:
+            align = "right"
+            anchor_x = sorted(orig_x1)[len(orig_x1) // 2]
+        else:
+            centers = [(float(ln["bbox"].x0) + float(ln["bbox"].x1)) / 2.0 for ln in orig]
+            if spread(centers) <= tol:
+                align = "center"
+                anchor_x = sorted(centers)[len(centers) // 2]
+
+    # ---- 行距：优先用原块相邻基线间距的均值；单行按字号的 1.2 倍 ----
+    deltas = [orig_y[i + 1] - orig_y[i] for i in range(len(orig_y) - 1)
+              if orig_y[i + 1] - orig_y[i] > 0.5]
+    line_h = (sum(deltas) / len(deltas)) if deltas else size * 1.2
+    if line_h < size * 0.75:
+        line_h = size * 1.2
+    first_baseline = orig_y[0] if orig_y else oy + size
+
+    # ---- 折行宽度：多行块按原块宽度折；单行块可向右延伸到可见页右边界 ----
+    if len(orig) >= 2:
+        wrap_width = max(orig_w) if orig_w else 0.0
+    else:
+        # orig_x[0] 是相对当前 CropBox 的内容坐标，可延伸到可见页右边界（raw 坐标下宽度=crop.width）
+        right_limit = float(crop.width) - orig_x[0] - 10.0 if orig_x else float(crop.width) - 10.0
+        wrap_width = max(size * 2.0, right_limit)
+    if wrap_width <= 0.0:
+        wrap_width = 1e9
+
+    input_lines = new_text.split("\n") if new_text else []
+    has_visible_text = any(line.strip() for line in input_lines)
+
+    tmp_path = ""
+    kind = "base14"
+    alias = "helv"
+    fontfile = ""
+    measure_font = None
+    placements: list[tuple[str, float, float]] = []  # (文字, x_raw, 基线 y_raw)
+    try:
+        if has_visible_text:
+            kind, alias, fontfile, measure_font, tmp_path = _prepare_edit_font(
+                info.font_name, info.flags, new_text)
+            rendered_lines: list[str] = []
+            for logical in input_lines:
+                rendered_lines.extend(
+                    _wrap_edit_line(logical, measure_font, size, wrap_width))
+            for index, piece in enumerate(rendered_lines):
+                y = first_baseline + index * line_h
+                if not piece:
+                    placements.append(("", anchor_x, y))
+                    continue
+                try:
+                    w = float(measure_font.text_length(piece, fontsize=size))
+                except Exception:  # noqa: BLE001
+                    w = len(piece) * size
+                if align == "right":
+                    x = anchor_x - w
+                elif align == "center":
+                    x = anchor_x - w / 2.0
+                else:
+                    x = anchor_x
+                placements.append((piece, x, y))
+
+        # ---- 展开 CropBox（和 redact_region 同样的绕行），只在未旋转内容绝对坐标里操作 ----
+        # 页面自带 /Rotate 时，add_redact_annot / insert_text 仍按未旋转内容坐标写入，
+        # /Rotate 会在显示和导出时自动应用，不需要额外旋转。
+        saved_crop = _normalized(fitz.Rect(page.cropbox)) if _page_is_cropped(page) else None
+        try:
+            if saved_crop is not None:
+                page.set_cropbox(page.mediabox)
+                page = doc.load_page(page_no)
+
+            # 1) 只擦除这个文本块的文字：每个 span 一个矩形（避免整块外接框误伤同排其它块）
+            annot_rects = []
+            for rect in info.redact_rects:
+                r = fitz.Rect(rect.x0 + ox, rect.y0 + oy, rect.x1 + ox, rect.y1 + oy)
+                if r.is_empty or r.width <= 0.05 or r.height <= 0.05:
+                    continue
+                page.add_redact_annot(r, fill=False)
+                annot_rects.append(r)
+            if not annot_rects:
+                # 没有可用的 span 矩形：退回到每个行框
+                for ln in info.lines:
+                    r = fitz.Rect(ln["bbox"]) 
+                    r = fitz.Rect(r.x0 + ox, r.y0 + oy, r.x1 + ox, r.y1 + oy)
+                    if r.width > 0.05 and r.height > 0.05:
+                        page.add_redact_annot(r, fill=False)
+                        annot_rects.append(r)
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
+            page = doc.load_page(page_no)
+
+            # 2) 核对原文字确实已擦掉（字符中心仍在任一擦除矩形内 → 失败）
+            try:
+                residual = 0
+                raw_after = page.get_text("rawdict")
+                for blk in raw_after.get("blocks", []):
+                    if blk.get("type", 0) != 0:
+                        continue
+                    for line in blk.get("lines", []):
+                        for span in line.get("spans", []):
+                            for ch in span.get("chars", []):
+                                bb = ch.get("bbox")
+                                if not bb or len(bb) != 4:
+                                    continue
+                                cx = (float(bb[0]) + float(bb[2])) / 2.0
+                                cy = (float(bb[1]) + float(bb[3])) / 2.0
+                                for r in annot_rects:
+                                    if r.contains(fitz.Point(cx, cy)):
+                                        residual += 1
+                                        break
+                if residual:
+                    raise PdfError(f"原文本块仍有 {residual} 个字符未能移除，已放弃本次编辑")
+            except PdfError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("文本块擦除自检异常（忽略）: %s", exc)
+
+            # 3) 写回新文字
+            if placements and has_visible_text:
+                res_name = alias if kind == "base14" else _unique_edit_font_res(page)
+                for piece, x, y in placements:
+                    if not piece.strip():
+                        continue
+                    kwargs: dict = {
+                        "fontsize": size,
+                        "color": info.color,
+                        "fontname": res_name,
+                        "overlay": True,
+                    }
+                    if kind == "file":
+                        kwargs["fontfile"] = fontfile
+                    page.insert_text(fitz.Point(x + ox, y + oy), piece, **kwargs)
+        finally:
+            if saved_crop is not None:
+                try:
+                    doc.load_page(page_no).set_cropbox(saved_crop)
+                except Exception as exc:  # noqa: BLE001
+                    _LOG.warning("文本块编辑后恢复 CropBox 失败 page=%s: %s", page_no, exc)
+    except PdfError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise PdfError(f"编辑文本块失败：{exc}") from exc
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    if not has_visible_text:
+        return True, "已删除该文本块的文字（Ctrl+Z 可撤销）"
+    return True, "已更新文本块（Ctrl+Z 可撤销）"
+
+
+# --------------------------------------------------------------------------- #
 # 表单（AcroForm）：读取 + 填写 + 用嵌入中文字体生成外观流（V5）
 # --------------------------------------------------------------------------- #
 # 实测结论（别改）：

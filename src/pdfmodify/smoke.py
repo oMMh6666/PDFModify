@@ -75,6 +75,22 @@ def run(report_path: str) -> int:
         written, problems = pdfcore.export_pages([pdfcore.ExportItem(doc, 0)], plain)
         check("导出普通 PDF", written == 1 and os.path.isfile(plain) and not problems)
 
+        # ---- V8：文本块在位编辑（中文子集字体嵌入 + 原位替换）----
+        edit_doc = fitz.open()
+        edit_page = edit_doc.new_page(width=400, height=200)
+        edit_page.insert_text((40, 60), "EDIT-OLD 原文", fontname="china-s", fontsize=14)
+        edit_raw = edit_page.get_text("rawdict")
+        edit_bi = next(i for i, b in enumerate(edit_raw["blocks"]) if b.get("type", 0) == 0)
+        edit_info = pdfcore.text_block_info(edit_doc, 0, edit_bi)
+        changed, _emsg = pdfcore.replace_text_block(
+            edit_doc, 0, edit_bi, "EDIT-NEW 新文字", expected_text=edit_info.text)
+        edit_text = edit_doc[0].get_text()
+        check("文本块在位编辑：中文旧文字移除、新文字原位写回",
+              changed and "EDIT-NEW" in edit_text and "新文字" in edit_text
+              and "EDIT-OLD" not in edit_text and "原文" not in edit_text,
+              repr(edit_text))
+        edit_doc.close()
+
         # ---- V5：AcroForm 表单读取 + 中文回填 + 导出保留控件（需要 fontTools 子集字体）----
         form_path = os.path.join(tmp, "form.pdf")
         maker = fitz.open()
