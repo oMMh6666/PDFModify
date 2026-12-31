@@ -9,13 +9,13 @@ import traceback
 from datetime import datetime
 
 from PySide6.QtCore import (QEvent, QPoint, QRect, QRectF, QSize, QStandardPaths, Qt, QTimer, Signal)
-from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-                               QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
+                               QFontComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+                               QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
                                QSlider, QToolBar, QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
-from . import APP_NAME, __version__, fileassoc, paths, pdfcore, templates
+from . import APP_NAME, __version__, fileassoc, paths, pdfcore, systemfonts, templates
 from .canvas import Canvas
 from .icons import app_icon, make_icon
 from .model import Model
@@ -27,6 +27,7 @@ from .settings import (ANNOT_COLORS, ANNOT_DEFAULT_COLOR, ANNOT_DEFAULT_SHAPE,
                        JPG_QUALITY_DEFAULT, Settings)
 from .signature import (import_signature_png, list_signature_files, signature_display_name,
                         sort_signature_paths, validate_signature_png)
+from .textstyle import DEFAULT_ANNOT_FONT
 from .theme import apply_palette, system_theme
 
 # V7 启动提速：对话框（dialogs）和打印预览（printpreview，含 QtPrintSupport）
@@ -508,10 +509,46 @@ class MainWindow(QMainWindow):
         self.annot_text_edit.setToolTip("修改选中文本标注的内容（支持多行，Enter 换行）；输入即时生效")
         self.annot_text_edit.textChanged.connect(
             lambda: self._on_annot_text_edited(self.annot_text_edit.toPlainText()))
+        self.annot_text_edit.cursorPositionChanged.connect(self._on_annot_edit_cursor_changed)
+        self.annot_text_edit.selectionChanged.connect(self._on_annot_edit_cursor_changed)
         layout.addWidget(self.annot_text_edit)
 
+        # V8.1：文本标注的字体 / 加粗 / 倾斜（作用于文本框里选中的字符；未选中时作用于整条）
+        self.annot_font_tag = QLabel("字体")
+        self.annot_font_tag.setObjectName("hint")
+        layout.addWidget(self.annot_font_tag)
+        self.annot_font_combo = QFontComboBox()
+        # Qt 在个别平台（如 offscreen 测试环境）字体数据库为空：用本机字体目录扫描结果兜底，
+        # 保证下拉框始终列出本机已安装字体。
+        if self.annot_font_combo.count() < 10:
+            try:
+                self.annot_font_combo.clear()
+                for _family in systemfonts.available_families():
+                    self.annot_font_combo.addItem(_family)
+            except Exception:  # noqa: BLE001
+                pass
+        self.annot_font_combo.setFixedWidth(138)
+        self.annot_font_combo.setToolTip("选择本机已安装字体；作用于选中的文字（未选中时作用于整条标注）")
+        self.annot_font_combo.currentTextChanged.connect(self._on_annot_font_changed)
+        self.annot_font_combo.activated.connect(self._on_annot_font_activated)
+        layout.addWidget(self.annot_font_combo)
+        self.annot_bold_btn = QPushButton("B")
+        self.annot_bold_btn.setCheckable(True)
+        self.annot_bold_btn.setFixedSize(28, 26)
+        self.annot_bold_btn.setStyleSheet("font-weight:800; padding: 0px;")
+        self.annot_bold_btn.setToolTip("加粗选中的文字（未选中时作用于整条标注）")
+        self.annot_bold_btn.clicked.connect(self._on_annot_bold_clicked)
+        layout.addWidget(self.annot_bold_btn)
+        self.annot_italic_btn = QPushButton("I")
+        self.annot_italic_btn.setCheckable(True)
+        self.annot_italic_btn.setFixedSize(28, 26)
+        self.annot_italic_btn.setStyleSheet("font-style:italic; font-weight:700; padding: 0px;")
+        self.annot_italic_btn.setToolTip("倾斜选中的文字（未选中时作用于整条标注）")
+        self.annot_italic_btn.clicked.connect(self._on_annot_italic_clicked)
+        layout.addWidget(self.annot_italic_btn)
+
         layout.addStretch(1)
-        hint = QLabel("拖手柄缩放/旋转 · 双击文字改字 · Del 删除")
+        hint = QLabel("选中文字改字体/加粗/倾斜 · 双击文字改字 · Del 删除")
         hint.setObjectName("hint")
         layout.addWidget(hint)
 
@@ -573,6 +610,11 @@ class MainWindow(QMainWindow):
         sel = self.canvas.selected_annotation
         if sel is None:
             self.annot_edit_bar.setVisible(False)
+            if hasattr(self, "annot_font_combo"):
+                self.annot_font_combo.setVisible(False)
+                self.annot_font_tag.setVisible(False)
+                self.annot_bold_btn.setVisible(False)
+                self.annot_italic_btn.setVisible(False)
             if hasattr(self, "annot_shape_combo"):
                 self.annot_shape_combo.setEnabled(True)
             self._show_annot_width_ui(self._annot_width)
@@ -591,12 +633,106 @@ class MainWindow(QMainWindow):
         is_text = ann.shape == "text"
         self.annot_text_tag.setVisible(is_text)
         self.annot_text_edit.setVisible(is_text)
+        self.annot_font_tag.setVisible(is_text)
+        self.annot_font_combo.setVisible(is_text)
+        self.annot_bold_btn.setVisible(is_text)
+        self.annot_italic_btn.setVisible(is_text)
         if is_text and not self.annot_text_edit.hasFocus():
             if self.annot_text_edit.toPlainText() != ann.text:
                 self.annot_text_edit.blockSignals(True)
                 self.annot_text_edit.setPlainText(ann.text)
                 self.annot_text_edit.blockSignals(False)
+        if is_text:
+            self._sync_annot_font_controls(ann)
         self._update_annot_label()
+
+    def _sync_annot_font_controls(self, ann=None) -> None:
+        """把字体下拉 / B / I 同步成当前选区（或整条）的样式，期间不发信号。"""
+        if not hasattr(self, "annot_font_combo"):
+            return
+        sel = self.canvas.selected_annotation
+        if ann is None:
+            if sel is None or sel.annotation().shape != "text":
+                return
+            ann = sel.annotation()
+        styles = ann.normalized_char_styles()
+        if not styles:
+            return
+        cursor = self.annot_text_edit.textCursor()
+        ref: list[dict]
+        if cursor.hasSelection():
+            a = max(0, min(len(styles), cursor.selectionStart()))
+            b = max(a, min(len(styles), cursor.selectionEnd()))
+            ref = styles[a:b] or styles
+        elif self.annot_text_edit.hasFocus():
+            pos = max(0, min(len(styles) - 1, cursor.position()))
+            ref = [styles[pos]]
+        else:
+            ref = styles
+        # 选中的字符字体可能不一致：下拉显示第一个（或出现最多的）字体
+        families = [s["font"] for s in ref if s["font"]]
+        if families:
+            family = max(set(families), key=families.count)
+        else:
+            family = DEFAULT_ANNOT_FONT
+        self.annot_font_combo.blockSignals(True)
+        idx = self.annot_font_combo.findText(family)
+        if idx >= 0:
+            self.annot_font_combo.setCurrentIndex(idx)
+        else:
+            self.annot_font_combo.setCurrentFont(QFont(family))
+        self.annot_font_combo.blockSignals(False)
+        all_bold = all(bool(s["bold"]) for s in ref)
+        all_italic = all(bool(s["italic"]) for s in ref)
+        for btn, val in ((self.annot_bold_btn, all_bold), (self.annot_italic_btn, all_italic)):
+            btn.blockSignals(True)
+            btn.setChecked(bool(val))
+            btn.blockSignals(False)
+
+    def _on_annot_edit_cursor_changed(self) -> None:
+        sel = self.canvas.selected_annotation
+        if sel is not None and sel.annotation().shape == "text":
+            self._sync_annot_font_controls(sel.annotation())
+
+    def _on_annot_font_changed(self, family: str) -> None:
+        sel = self.canvas.selected_annotation
+        if sel is None or sel.annotation().shape != "text":
+            return
+        name = str(family or "").strip()
+        if not name:
+            return
+        self._apply_annot_text_format(font=name)
+
+    def _on_annot_font_activated(self, _index: int) -> None:
+        # 用户点了下拉里当前已显示的同名字体也要应用（选区可能是混合字体）
+        self._on_annot_font_changed(self.annot_font_combo.currentText())
+
+    def _on_annot_bold_clicked(self) -> None:
+        sel = self.canvas.selected_annotation
+        if sel is None or sel.annotation().shape != "text":
+            return
+        self._apply_annot_text_format(bold=self.annot_bold_btn.isChecked())
+
+    def _on_annot_italic_clicked(self) -> None:
+        sel = self.canvas.selected_annotation
+        if sel is None or sel.annotation().shape != "text":
+            return
+        self._apply_annot_text_format(italic=self.annot_italic_btn.isChecked())
+
+    def _apply_annot_text_format(self, font: str | None = None, bold: bool | None = None,
+                                 italic: bool | None = None) -> None:
+        sel = self.canvas.selected_annotation
+        if sel is None or sel.annotation().shape != "text":
+            return
+        cursor = self.annot_text_edit.textCursor()
+        if cursor.hasSelection():
+            start, end = cursor.selectionStart(), cursor.selectionEnd()
+        else:
+            start, end = None, None
+        self.canvas.format_selected_annotation_text(
+            start, end, font=font, bold=bold, italic=italic)
+        self._sync_annot_font_controls(self.canvas.selected_annotation.annotation()
+                                       if self.canvas.selected_annotation is not None else None)
 
     def _on_annotation_selected(self, _item) -> None:
         self._sync_annot_controls_from_selection()
@@ -2905,7 +3041,7 @@ class MainWindow(QMainWindow):
         repo_url = "https://github.com/oMMh6666/PDFModify"
         html = (
             f"<b>{APP_NAME} {__version__}</b><br>"
-            "高效 PDF 修改工具：拖页排序、旋转、标记密文涂黑、填写表单、文本块在位编辑、拼版、拆分页面、打印（带预览）、加密。<br><br>"
+            "高效 PDF 修改工具：拖页排序、旋转、标记密文涂黑、填写表单、文本标注（逐字字体/加粗/倾斜）、文本块在位编辑、拼版、拆分页面、打印（带预览）、加密。<br><br>"
             f"配置文件目录：<br>{paths.config_dir()}<br><br>"
             f"拼版模板：<br>{templates_path()}<br><br>"
             "开源协议：<b>MIT License</b>（详见仓库 LICENSE）<br>"
@@ -2922,7 +3058,33 @@ class MainWindow(QMainWindow):
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         for label in box.findChildren(QLabel):
             label.setOpenExternalLinks(True)
-        box.exec()
+
+        # V8.1：关于弹窗点任意位置（空白/文字/链接/按钮/弹窗外）都直接关闭
+        from PySide6.QtCore import QObject
+
+        class _AboutClickCloser(QObject):
+            def __init__(self, target) -> None:
+                super().__init__(target)
+                self._target = target
+
+            def eventFilter(self, obj, event):  # noqa: N802
+                if event.type() == QEvent.MouseButtonPress and self._target.isVisible():
+                    self._target.done(int(QMessageBox.StandardButton.Ok))
+                    return True
+                return False
+
+        app = QApplication.instance()
+        closer = _AboutClickCloser(box)
+        if app is not None:
+            app.installEventFilter(closer)
+        try:
+            box.exec()
+        finally:
+            if app is not None:
+                app.removeEventFilter(closer)
+            # 关掉后销毁弹窗（其子对象 closer 一并释放）；不要单独 deleteLater closer，
+            # 否则 Qt 在下次打开模态弹窗时会异常中止
+            box.deleteLater()
 
     def _show_error(self, title: str, exc: Exception) -> None:
         detail = traceback.format_exc(limit=3)

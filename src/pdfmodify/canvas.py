@@ -1818,7 +1818,8 @@ class Canvas(QGraphicsView):
         self._select_annotation(None)
 
     def update_selected_annotation(self, color: str | None = None, width: float | None = None,
-                                   rotation: float | None = None, text: str | None = None) -> bool:
+                                   rotation: float | None = None, text: str | None = None,
+                                   char_styles: list | None = None) -> bool:
         """原地修改当前选中的标注（颜色 / 粗细 / 旋转角 / 文本内容），用于选中后的属性编辑。"""
         ann_item = self.selected_annotation
         if ann_item is None:
@@ -1849,7 +1850,15 @@ class Canvas(QGraphicsView):
         if text is not None and ann.shape == "text":
             value = str(text)
             if value.strip() and value != ann.text:
-                ann.text = value
+                if char_styles is not None and len(char_styles) == len(value):
+                    ann.char_styles = [dict(s) if isinstance(s, dict) else s for s in char_styles]
+                    ann.text = value
+                else:
+                    ann.set_text(value)
+                changed = True
+        elif char_styles is not None and ann.shape == "text" and ann.text:
+            if len(char_styles) == len(ann.text):
+                ann.char_styles = [dict(s) if isinstance(s, dict) else s for s in char_styles]
                 changed = True
         if changed:
             ann_item.set_annotation(ann)
@@ -1857,6 +1866,29 @@ class Canvas(QGraphicsView):
             self.annotationEdited.emit()
             self.annotationsChanged.emit(self.annotation_count())
         return changed
+
+    def format_selected_annotation_text(self, start: int | None = None, end: int | None = None,
+                                        font: str | None = None, bold: bool | None = None,
+                                        italic: bool | None = None) -> bool:
+        """给选中文本标注的指定字符范围设置字体 / 粗体 / 斜体；范围为空表示整条。"""
+        ann_item = self.selected_annotation
+        if ann_item is None or ann_item.annotation().shape != "text":
+            return False
+        ann = ann_item.annotation()
+        n = len(ann.text)
+        if start is None or end is None:
+            a, b = 0, n
+        else:
+            a, b = max(0, min(n, int(start))), max(0, min(n, int(end)))
+            if a > b:
+                a, b = b, a
+        if not ann.apply_char_style(a, b, font=font, bold=bold, italic=italic):
+            return False
+        ann_item.set_annotation(ann)
+        self.viewport().update()
+        self.annotationEdited.emit()
+        self.annotationsChanged.emit(self.annotation_count())
+        return True
 
     def start_text_edit_for_selected(self) -> bool:
         """打开选中文本标注的内嵌编辑框（预填原内容，修改的是同一条标注）。"""
@@ -2046,7 +2078,7 @@ class Canvas(QGraphicsView):
             if text and item is not None and existing in item.annotations:
                 ann = existing.annotation()
                 if text != ann.text:
-                    ann.text = text
+                    ann.set_text(text)
                     existing.set_annotation(ann)
                     self.viewport().update()
                     self.annotationEdited.emit()
@@ -2111,6 +2143,7 @@ class Canvas(QGraphicsView):
                     spec["pos"] = (piv_v[0] + (ann.x1 - piv.x()),
                                    piv_v[1] + (ann.y1 - piv.y()))
                     spec["text"] = ann.text
+                    spec["char_styles"] = ann.normalized_char_styles()
                 specs.append(spec)
             applied = self.model.apply_annotations(ref, specs)
             if applied:

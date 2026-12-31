@@ -226,6 +226,31 @@ def run(report_path: str) -> int:
         aprobe.close()
         pdfcore.close_quietly(adoc)
 
+        # ---- V8.1：标注逐字字体/加粗/倾斜 ----
+        fdoc = pdfcore.open_document(plain)
+        fstyles = ([{"font": "Arial", "bold": True, "italic": True}] * 5
+                   + [{"font": "Times New Roman", "bold": True, "italic": False}] * 5)
+        fcount = pdfcore.apply_page_annotations(fdoc, 0, [{
+            "shape": "text", "pos": (30, 230), "text": "HelloWorld",
+            "color": "#E53935", "width": 3.0, "char_styles": fstyles,
+        }])
+        fspans = []
+        for blk in fdoc[0].get_text("dict").get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                line_spans = ln.get("spans", [])
+                line_txt = "".join(sp.get("text", "") for sp in line_spans)
+                if "HelloWorld" in "".join(line_txt.split()):
+                    fspans.extend(line_spans)
+        ffnames = [sp.get("font", "") for sp in fspans]
+        check("标注逐字字体：Arial 粗斜体 + Times New Roman 粗体分别嵌入",
+              fcount == 1
+              and any("Arial" in n and "Bold" in n and "Italic" in n for n in ffnames)
+              and any("TimesNewRoman" in n and "Bold" in n for n in ffnames),
+              f"count={fcount} fonts={ffnames}")
+        pdfcore.close_quietly(fdoc)
+
         # ---- V6.2：签名 PNG（透明通道 + 任意角旋转，依赖随包携带的 Pillow）----
         sign_path = os.path.join(tmp, "sign.png")
         from PIL import Image

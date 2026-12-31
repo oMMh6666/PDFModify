@@ -9,5 +9,5 @@
     dialogs / mainwindow          界面
 """
 
-__version__ = "8.0.0"
+__version__ = "8.1.0"
 APP_NAME = "PDFModify"

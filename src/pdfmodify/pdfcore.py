@@ -25,10 +25,12 @@ import secrets
 from dataclasses import dataclass, field
 from typing import NamedTuple, Sequence
 
-from . import paths
+from . import paths, systemfonts
 from ._lazy import lazy_module
 from .settings import ANNOT_WIDTH_MAX, JPG_DPI_MAX, JPG_DPI_MIN
 from .templates import NupTemplate, SplitTemplate
+from .textstyle import (DEFAULT_ANNOT_FONT, line_runs, normalize_char_styles,
+                        runs_to_char_styles)
 
 _LOG = logging.getLogger(__name__)
 
@@ -1105,6 +1107,199 @@ def _insert_signature_image(op: "fitz.Page", image_path: str, rect: "fitz.Rect",
     op.insert_image(target, stream=data, overlay=True, keep_proportion=False)
 
 
+def _annot_spec_char_styles(raw_text: str, spec: dict) -> list[dict]:
+    """解析标注文本 spec 的逐字符样式（兼容 char_styles / styles / runs / font 整体字段）。"""
+    if not raw_text:
+        return []
+    runs = spec.get("runs")
+    if isinstance(runs, (list, tuple)) and runs:
+        return runs_to_char_styles(raw_text, runs)
+    styles = spec.get("char_styles")
+    if styles is None:
+        styles = spec.get("styles")
+    if isinstance(styles, (list, tuple)) and styles:
+        return normalize_char_styles(raw_text, styles)
+    base = {
+        "font": str(spec.get("font") or spec.get("family") or "").strip(),
+        "bold": bool(spec.get("bold", False)),
+        "italic": bool(spec.get("italic", False)),
+    }
+    return [dict(base) for _ in raw_text]
+
+
+def _resolve_annot_face(family: str, bold: bool, italic: bool):
+    """解析标注文本字体（本机字体）；找不到选中字体时退回默认微软雅黑。"""
+    name = str(family or "").strip() or DEFAULT_ANNOT_FONT
+    face = systemfonts.resolve_font(name, bool(bold), bool(italic))
+    if face is not None:
+        return face
+    if name.casefold() != DEFAULT_ANNOT_FONT.casefold():
+        face = systemfonts.resolve_font(DEFAULT_ANNOT_FONT, bool(bold), bool(italic))
+        if face is not None:
+            return face
+    for candidate in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyh.ttf",
+                      r"C:\Windows\Fonts\simsun.ttc", r"C:\Windows\Fonts\simhei.ttf"):
+        if os.path.isfile(candidate):
+            return systemfonts.ResolvedFont(candidate, 0, False, bool(italic))
+    return None
+
+
+def _annot_face_key(face) -> tuple:
+    if face is None:
+        return ("", 0, False, False)
+    return (str(face.path), int(face.index), bool(face.synthetic_bold),
+            bool(face.synthetic_italic))
+
+
+def _prepare_annot_text_layout(text_records: list[dict]):
+    """按逐字符样式拆分字体、准备字体子集并生成逐行绘制片段。
+
+    返回 (layout_records, prepared, temp_files)：
+      prepared[font_key] = {fontname, fontfile, measure, synth_bold, synth_italic}
+    """
+    resolve_cache: dict[tuple[str, bool, bool], object] = {}
+    glyphs_cache: dict[tuple[str, int], frozenset[int] | None] = {}
+
+    def resolve(family: str, bold: bool, italic: bool):
+        key = (str(family or "").strip() or DEFAULT_ANNOT_FONT, bool(bold), bool(italic))
+        if key not in resolve_cache:
+            resolve_cache[key] = _resolve_annot_face(*key)
+        return resolve_cache[key]
+
+    def glyphs_for(face):
+        if face is None or not getattr(face, "path", ""):
+            return None
+        k = (str(face.path), int(face.index))
+        if k not in glyphs_cache:
+            glyphs_cache[k] = systemfonts.glyph_set(face.path, face.index)
+        return glyphs_cache[k]
+
+    def split_by_coverage(segment: str, style: dict):
+        family = style.get("font") or DEFAULT_ANNOT_FONT
+        bold = bool(style.get("bold"))
+        italic = bool(style.get("italic"))
+        face = resolve(family, bold, italic)
+        if face is None:
+            face = resolve(DEFAULT_ANNOT_FONT, bold, italic)
+        fallback = None
+        main_glyphs = glyphs_for(face)
+        pieces: list[tuple[str, object]] = []
+        cur_text = ""
+        cur_face = None
+        for ch in segment:
+            chosen = face
+            code = ord(ch)
+            if (face is not None and main_glyphs is not None and code >= 32
+                    and code not in main_glyphs):
+                if fallback is None:
+                    fallback = resolve(DEFAULT_ANNOT_FONT, bold, italic) or face
+                fb_glyphs = glyphs_for(fallback)
+                if fallback is not face or fb_glyphs is None or code in fb_glyphs:
+                    chosen = fallback
+            if chosen is not cur_face and cur_text:
+                pieces.append((cur_text, cur_face))
+                cur_text = ""
+            cur_face = chosen
+            cur_text += ch
+        if cur_text:
+            pieces.append((cur_text, cur_face))
+        return pieces
+
+    chars_by_key: dict[tuple, set[int]] = {}
+    face_by_key: dict[tuple, object] = {}
+    layout_records: list[dict] = []
+    for rec in text_records:
+        lines_layout: list[list[tuple[str, tuple]]] = []
+        for runs in line_runs(rec["text"], rec["styles"]):
+            line_segments: list[tuple[str, tuple]] = []
+            for seg, style in runs:
+                if not seg:
+                    continue
+                for sub, face in split_by_coverage(seg, style):
+                    if not sub:
+                        continue
+                    key = _annot_face_key(face)
+                    face_by_key[key] = face
+                    bucket = chars_by_key.setdefault(key, set())
+                    for ch in sub:
+                        if ord(ch) >= 32:
+                            bucket.add(ord(ch))
+                    line_segments.append((sub, key))
+            lines_layout.append(line_segments)
+        item = dict(rec)
+        item["lines"] = lines_layout
+        layout_records.append(item)
+
+    prepared: dict[tuple, dict] = {}
+    temp_files: list[str] = []
+    for idx, (key, chars) in enumerate(chars_by_key.items()):
+        face = face_by_key.get(key)
+        res_name = "PMF_ANNOT" if idx == 0 else f"PMF_AN{idx}"
+        tmp_path = ""
+        measure = None
+        unicodes = set(chars)
+        unicodes.add(ord("?"))
+
+        def try_subset(src_path: str, font_number: int = 0) -> bool:
+            nonlocal tmp_path, measure
+            if not src_path or not os.path.isfile(src_path):
+                return False
+            candidate_tmp = os.path.join(
+                paths.cache_dir(), f"annotfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+            try:
+                if _subset_font_file(src_path, unicodes, candidate_tmp, font_number):
+                    font = fitz.Font(fontfile=candidate_tmp)
+                    tmp_path = candidate_tmp
+                    measure = font
+                    temp_files.append(candidate_tmp)
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("标注字体加载失败 %s: %s", src_path, exc)
+            try:
+                if os.path.isfile(candidate_tmp):
+                    os.remove(candidate_tmp)
+            except OSError:
+                pass
+            return False
+
+        ok = False
+        if face is not None and getattr(face, "path", ""):
+            ok = try_subset(face.path, int(face.index))
+        if not ok:
+            for candidate in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyh.ttf"):
+                if try_subset(candidate, 0):
+                    ok = True
+                    break
+        if not ok:
+            # 兜底：PyMuPDF 自带 CJK 字体写成临时文件
+            try:
+                fallback = fitz.Font("cjk")
+                candidate_tmp = os.path.join(
+                    paths.cache_dir(), f"annotfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
+                with open(candidate_tmp, "wb") as fh:
+                    fh.write(fallback.buffer)
+                measure = fitz.Font(fontfile=candidate_tmp)
+                tmp_path = candidate_tmp
+                temp_files.append(candidate_tmp)
+                ok = True
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("标注字体兜底 CJK 失败: %s", exc)
+        if not ok:
+            res_name = "china-s"
+            try:
+                measure = fitz.Font("cjk")
+            except Exception:  # noqa: BLE001
+                measure = None
+        prepared[key] = {
+            "fontname": res_name,
+            "fontfile": tmp_path,
+            "measure": measure,
+            "synth_bold": bool(key[2]),
+            "synth_italic": bool(key[3]),
+        }
+    return layout_records, prepared, temp_files
+
+
 def apply_page_annotations(doc: fitz.Document, page_no: int,
                            annotations: Sequence[dict]) -> int:
     """把一批标注（视觉坐标 pt）叠加到页面最上方，不修改原 PDF 内容。
@@ -1131,13 +1326,12 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
 
     overlay = fitz.open()
     applied = 0
-    annot_font_tmp = ""
+    annot_tmp_files: list[str] = []
     try:
         op = overlay.new_page(width=width_pt, height=height_pt)
         shape = op.new_shape()
-        # (基线点, 文本, 字号, 颜色, 旋转角, 旋转中心)
-        texts: list[tuple[tuple[float, float], str, float, tuple[float, float, float],
-                          float, tuple[float, float]]] = []
+        # 文本记录：位置 / 文字 / 逐字符样式 / 字号 / 颜色 / 旋转角 / 旋转中心
+        texts: list[dict] = []
         # (图片路径, 未旋转矩形, 旋转角, 旋转中心)
         images: list[tuple[str, "fitz.Rect", float, tuple[float, float]]] = []
         for spec in annotations:
@@ -1217,9 +1411,16 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                                  lineJoin=1)
                     applied += 1
                 elif kind == "text":
-                    text = str(spec.get("text") or "").strip()
+                    raw_text = str(spec.get("text") or "")
+                    text = raw_text.strip()
                     if not text:
                         continue
+                    lead = len(raw_text) - len(raw_text.lstrip())
+                    raw_styles = _annot_spec_char_styles(raw_text, spec)
+                    styles = raw_styles[lead:lead + len(text)]
+                    if len(styles) < len(text):
+                        styles = styles + [{"font": "", "bold": False, "italic": False}
+                                           for _ in range(len(text) - len(styles))]
                     raw = spec.get("pos") or (0, 0)
                     px = max(page_rect.x0, min(float(raw[0]), page_rect.x1))
                     py = max(page_rect.y0, min(float(raw[1]), page_rect.y1))
@@ -1229,7 +1430,15 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     tw = max(len(line) for line in lines_txt) * fontsize
                     th = len(lines_txt) * fontsize * 1.3
                     pivot = _spec_pivot(spec, (px + tw / 2.0, py + th / 2.0))
-                    texts.append(((pos.x, pos.y), text, fontsize, color, rotation, pivot))
+                    texts.append({
+                        "pos": (pos.x, pos.y),
+                        "text": text,
+                        "styles": styles,
+                        "fontsize": fontsize,
+                        "color": color,
+                        "rotation": rotation,
+                        "pivot": pivot,
+                    })
                     applied += 1
                 elif kind == "image":
                     image_path = str(spec.get("image_path") or "")
@@ -1256,22 +1465,13 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                     applied -= 1
 
         if texts:
-            # 画布用 Microsoft YaHei（QFont pixelSize）绘制文本；导出端必须用同一字体，
-            # 否则内置 china-s 会把英文/数字/空格画成全角宽度，应用后整行明显被拉宽。
-            # 这里按实际用到的字符把系统雅黑裁成很小的子集再嵌入（只增大几 KB~几十 KB）。
-            annot_font_file = ""
-            for candidate in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyh.ttf"):
-                if not os.path.isfile(candidate):
-                    continue
-                unicodes = {ord(ch) for _p, text, _fs, _c, _r, _pv in texts
-                            for ch in text if ord(ch) >= 32}
-                annot_font_tmp = os.path.join(
-                    paths.cache_dir(), f"annotfont_{os.getpid()}_{secrets.token_hex(4)}.ttf")
-                if _subset_font_file(candidate, unicodes, annot_font_tmp):
-                    annot_font_file = annot_font_tmp
-                    break
-                annot_font_tmp = ""
-            for (x, y), text, fontsize, color, rotation, pivot in texts:
+            layout_records, prepared, annot_tmp_files = _prepare_annot_text_layout(texts)
+            for rec in layout_records:
+                x, y = rec["pos"]
+                fontsize = rec["fontsize"]
+                color = rec["color"]
+                rotation = rec["rotation"]
+                pivot = rec["pivot"]
                 morph = None
                 if abs(rotation) >= 0.01:
                     rad = math.radians(rotation)
@@ -1283,20 +1483,46 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
                 # 基线间距却按未取整的 fontsize 计算；导出端保持完全相同口径，
                 # 字符大小与行距/原点才能和画布逐像素对齐。
                 glyph_size = float(max(1, int(round(float(fontsize)))))
-                for index, line in enumerate(text.splitlines() or [text]):
-                    if not line:
+                for index, segments in enumerate(rec["lines"]):
+                    if not segments:
                         continue
                     baseline = y + fontsize * (0.88 + index * 1.22)
                     if morph is None and (baseline <= page_rect.y0 + 1 or baseline > page_rect.y1):
                         continue
-                    if annot_font_file:
-                        kwargs = {"fontsize": glyph_size, "fontname": "PMF_ANNOT",
-                                  "fontfile": annot_font_file, "color": color}
-                    else:
-                        kwargs = {"fontsize": glyph_size, "fontname": "china-s", "color": color}
-                    if morph is not None:
-                        kwargs["morph"] = morph
-                    op.insert_text((max(page_rect.x0 + 1, x), baseline), line, **kwargs)
+                    x_cur = max(page_rect.x0 + 1, x)
+                    for seg, key in segments:
+                        if not seg:
+                            continue
+                        info = prepared.get(key)
+                        if info is None or info.get("measure") is None:
+                            continue
+                        kwargs = {"fontsize": glyph_size, "color": color}
+                        if info["fontfile"]:
+                            kwargs["fontname"] = info["fontname"]
+                            kwargs["fontfile"] = info["fontfile"]
+                        else:
+                            kwargs["fontname"] = info["fontname"]
+                        # 字体本身没有粗体字形时：填充 + 描边模拟加粗
+                        if info["synth_bold"]:
+                            kwargs["render_mode"] = 2
+                            kwargs["border_width"] = max(0.25, glyph_size * 0.035)
+                            kwargs["fill"] = color
+                        seg_morph = morph
+                        # 字体本身没有斜体字形时：水平切变模拟倾斜
+                        if info["synth_italic"]:
+                            shear = fitz.Matrix(1, 0, 0.25, 1, 0, 0)
+                            if morph is not None:
+                                seg_morph = (morph[0], morph[1] * shear)
+                            else:
+                                seg_morph = (fitz.Point(pivot[0], pivot[1]), shear)
+                        if seg_morph is not None:
+                            kwargs["morph"] = seg_morph
+                        op.insert_text((x_cur, baseline), seg, **kwargs)
+                        try:
+                            advance = float(info["measure"].text_length(seg, fontsize=glyph_size))
+                        except Exception:  # noqa: BLE001
+                            advance = len(seg) * glyph_size
+                        x_cur += max(0.0, advance)
 
         if applied:
             # 目标页可能带固有 /Rotate（扫描件常见 90/270/180）。show_pdf_page 的 rect
@@ -1333,9 +1559,10 @@ def apply_page_annotations(doc: fitz.Document, page_no: int,
         raise PdfError(f"叠加标注失败：{exc}") from exc
     finally:
         close_quietly(overlay)
-        if annot_font_tmp:
+        for tmp_font in annot_tmp_files:
             try:
-                os.remove(annot_font_tmp)
+                if tmp_font and os.path.isfile(tmp_font):
+                    os.remove(tmp_font)
             except OSError:
                 pass
     return applied
@@ -2595,7 +2822,8 @@ def document_has_forms(doc: fitz.Document) -> bool:
 
 
 # ---- 中文字体子集 ---- #
-def _subset_font_file(src_path: str, unicodes: set[int], out_path: str) -> bool:
+def _subset_font_file(src_path: str, unicodes: set[int], out_path: str,
+                      font_number: int = 0) -> bool:
     """用 fontTools 把系统字体裁成只含 unicodes 的子集文件。失败返回 False。"""
     try:
         from fontTools import subset
@@ -2604,7 +2832,7 @@ def _subset_font_file(src_path: str, unicodes: set[int], out_path: str) -> bool:
         _LOG.warning("fontTools 不可用，无法做字体子集: %s", exc)
         return False
     try:
-        tt = TTFont(src_path, fontNumber=0)
+        tt = TTFont(src_path, fontNumber=int(font_number))
         opts = subset.Options()
         opts.name_IDs = ["*"]
         opts.name_legacy = True

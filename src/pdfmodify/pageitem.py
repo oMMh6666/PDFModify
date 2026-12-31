@@ -12,12 +12,16 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
-                           QPainterPathStroker, QPen, QPixmap, QPolygonF, QTransform)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QPainter,
+                           QPainterPath, QPainterPathStroker, QPen, QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsObject, QGraphicsRectItem
+
+from .textstyle import (DEFAULT_ANNOT_FONT, is_default_style, line_runs, normalize_char_styles,
+                        normalize_style, reconcile_styles)
 
 PAGE_BG = QColor("#FFFFFF")
 PLACEHOLDER_BG = QColor("#3A3D42")
@@ -63,27 +67,67 @@ def norm_angle(deg: float) -> float:
     return float(deg) % 360.0
 
 
-def annotation_font(font_size: float) -> QFont:
-    """标注文本在画布上的字体。
+_QT_DEFAULT_FONT_CHECKED = False
+
+
+def _ensure_qt_default_font() -> None:
+    """Qt 字体库为空时（如 offscreen 无字体环境）加载默认中文字体，保证量宽与真实桌面一致。"""
+    global _QT_DEFAULT_FONT_CHECKED
+    if _QT_DEFAULT_FONT_CHECKED or QApplication.instance() is None:
+        return
+    _QT_DEFAULT_FONT_CHECKED = True
+    try:
+        if QFontDatabase.families():
+            return
+        from . import systemfonts
+        resolved = systemfonts.resolve_font(DEFAULT_ANNOT_FONT)
+        if resolved is not None and os.path.isfile(resolved.path):
+            QFontDatabase.addApplicationFont(resolved.path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def annotation_font(font_size: float, family: str = "", bold: bool = False,
+                    italic: bool = False) -> QFont:
+    """标注文本在画布上的字体（支持指定本机字体族与粗/斜体）。
 
     页面图元坐标是 pt（1 场景单位 = 1 PDF pt），而 QFont 的 pointSizeF 会按
     屏幕逻辑 DPI（通常 96）放大 4/3；这里必须用 pixelSize，画布字号才和导出
     PDF 的 fontsize 一致，也不会出现选区/旋转中心比实际文字偏大的错位。
     """
-    font = QFont("Microsoft YaHei")
+    _ensure_qt_default_font()
+    font = QFont(str(family or "").strip() or DEFAULT_ANNOT_FONT)
     font.setPixelSize(max(1, int(round(float(font_size)))))
+    if bold:
+        font.setBold(True)
+    if italic:
+        font.setItalic(True)
     return font
 
 
-def annotation_text_size(text: str, font_size: float) -> tuple[float, float]:
+def annotation_text_size(text: str, font_size: float, char_styles=None) -> tuple[float, float]:
     """文本标注在页面坐标里的实际内容框尺寸（画布绘制、选中框、旋转中心共用）。"""
     lines = text.splitlines() or [""]
     # PDF 叠加文字固定按 fontsize*(0.88 + 行号*1.22) 的基线、lineSpacing=1.22*fontsize
     # 绘制；画布内容框与基线用同一口径，导出前后文字上下/行距才不会漂。
     height = font_size * (1.14 + (len(lines) - 1) * 1.22)
+    styles = normalize_char_styles(text, char_styles) if char_styles else []
+    styled = bool(styles) and any(not is_default_style(s) for s in styles)
     if QApplication.instance() is not None:
-        metrics = QFontMetricsF(annotation_font(font_size))
-        width = max(metrics.horizontalAdvance(line) for line in lines)
+        _ensure_qt_default_font()
+        if not styled:
+            metrics = QFontMetricsF(annotation_font(font_size))
+            width = max(metrics.horizontalAdvance(line) for line in lines)
+            return max(1.0, width), max(1.0, height)
+        width = 1.0
+        for runs in line_runs(text, styles):
+            line_w = 0.0
+            for seg, st in runs:
+                if not seg:
+                    continue
+                f = annotation_font(font_size, st["font"], st["bold"], st["italic"])
+                line_w += QFontMetricsF(f).horizontalAdvance(seg)
+            width = max(width, line_w)
         return max(1.0, width), max(1.0, height)
     # 无 GUI 的纯核心测试兜底（不创建 QFontMetrics）
     return (max(1.0, max(len(line) for line in lines) * font_size),
@@ -103,10 +147,60 @@ class Annotation:
     y2: float = 0.0
     text: str = ""
     rotation: float = 0.0    # 绕 pivot 顺时针旋转角度（度，0~360）
+    # V8.1：文本逐字符样式，长度与 text 对齐；空列表 = 全部默认（微软雅黑、不加粗、不倾斜）
+    char_styles: list[dict] = field(default_factory=list)
 
     def clone(self) -> "Annotation":
         return Annotation(self.shape, self.color, self.width,
-                          self.x1, self.y1, self.x2, self.y2, self.text, self.rotation)
+                          self.x1, self.y1, self.x2, self.y2, self.text, self.rotation,
+                          [dict(s) for s in self.char_styles])
+
+    def normalized_char_styles(self) -> list[dict]:
+        if not self.text:
+            return []
+        return normalize_char_styles(self.text, self.char_styles)
+
+    def has_custom_text_style(self) -> bool:
+        return any(not is_default_style(s) for s in self.normalized_char_styles())
+
+    def apply_char_style(self, start: int, end: int, *, font: str | None = None,
+                         bold: bool | None = None, italic: bool | None = None) -> bool:
+        """给 [start, end) 范围内的字符设置字体 / 粗体 / 斜体；返回是否真的改了。"""
+        if self.shape != "text" or not self.text:
+            return False
+        n = len(self.text)
+        a = max(0, min(n, int(start)))
+        b = max(0, min(n, int(end)))
+        if a > b:
+            a, b = b, a
+        if a == b:
+            return False
+        styles = self.normalized_char_styles()
+        changed = False
+        new_font = str(font).strip() if font is not None else None
+        for i in range(a, b):
+            st = styles[i]
+            if new_font is not None and st["font"] != new_font:
+                st["font"] = new_font
+                changed = True
+            if bold is not None and bool(st["bold"]) != bool(bold):
+                st["bold"] = bool(bold)
+                changed = True
+            if italic is not None and bool(st["italic"]) != bool(italic):
+                st["italic"] = bool(italic)
+                changed = True
+        if changed:
+            self.char_styles = styles
+        return changed
+
+    def set_text(self, new_text: str) -> bool:
+        """修改文字并尽量保留原逐字符样式（未变部分样式对齐，新字符继承邻近样式）。"""
+        value = str(new_text)
+        if value == self.text:
+            return False
+        self.char_styles = reconcile_styles(self.text, self.char_styles, value)
+        self.text = value
+        return True
 
     def text_font_size(self) -> float:
         # 标注栏只有一个“粗细”控件：形状当线宽，文本按 ×4 当字号（默认 3 → 12pt）
@@ -118,7 +212,8 @@ class Annotation:
         if self.shape == "arrow":
             return QRectF(QPointF(self.x1, self.y1), QPointF(self.x2, self.y2)).normalized()
         # text 的实际边界按字体量；画布与导出共用这个框的中心作为旋转中心
-        width, height = annotation_text_size(self.text, self.text_font_size())
+        width, height = annotation_text_size(self.text, self.text_font_size(),
+                                             self.normalized_char_styles())
         return QRectF(self.x1, self.y1, width, height)
 
     def pivot(self) -> QPointF:
@@ -200,7 +295,8 @@ class AnnotationItem(QGraphicsObject):
         ann = self.ann
         if ann.shape in ("rect", "ellipse", "arrow"):
             return ann.bbox()
-        width, height = annotation_text_size(ann.text, ann.text_font_size())
+        width, height = annotation_text_size(ann.text, ann.text_font_size(),
+                                             ann.normalized_char_styles())
         return QRectF(ann.x1, ann.y1, width, height)
 
     def map_local_to_page(self, pt: QPointF) -> QPointF:
@@ -344,16 +440,30 @@ class AnnotationItem(QGraphicsObject):
                 painter.setBrush(QBrush(color))
                 painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in head]))
         elif ann.shape == "text" and ann.text:
-            font = self._font()
-            painter.setFont(font)
             painter.setPen(QPen(color))
             painter.setBrush(Qt.NoBrush)
             # 与 pdfcore 的逐行基线 (y + fontsize*(0.88 + i*1.22)) 对齐：
             # 用 QRectF + AlignTop 时 Qt 按字体 lineSpacing 放基线，导出后会上下偏 2~3pt，
             # 旋转后再放大成明显错位；逐行 drawText(QPointF) 本身就按基线绘制。
             fs = ann.text_font_size()
-            for i, line in enumerate(ann.text.splitlines() or [ann.text]):
-                painter.drawText(QPointF(ann.x1, ann.y1 + fs * (0.88 + i * 1.22)), line)
+            styles = ann.normalized_char_styles()
+            styled = any(not is_default_style(st) for st in styles)
+            if not styled:
+                font = self._font()
+                painter.setFont(font)
+                for i, line in enumerate(ann.text.splitlines() or [ann.text]):
+                    painter.drawText(QPointF(ann.x1, ann.y1 + fs * (0.88 + i * 1.22)), line)
+            else:
+                for i, runs in enumerate(line_runs(ann.text, styles)):
+                    baseline = ann.y1 + fs * (0.88 + i * 1.22)
+                    x = ann.x1
+                    for seg, st in runs:
+                        if not seg:
+                            continue
+                        f = annotation_font(fs, st["font"], st["bold"], st["italic"])
+                        painter.setFont(f)
+                        painter.drawText(QPointF(x, baseline), seg)
+                        x += QFontMetricsF(f).horizontalAdvance(seg)
 
         if self.selected:
             zoom = self._zoom()
