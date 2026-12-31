@@ -567,7 +567,7 @@ def main() -> None:
     # ================================================================== #
     print("\n[6. 版本号与程序描述同步]")
     # ================================================================== #
-    check("版本号升至 8.1.0", __version__ == "8.1.0", __version__)
+    check("版本号升至 8.1.1", __version__ == "8.1.1", __version__)
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
     build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
     mw_src = open(os.path.join(ROOT, "src", "pdfmodify", "mainwindow.py"),
@@ -575,8 +575,8 @@ def main() -> None:
     check("README 写明 V8.1 标注逐字字体/加粗/倾斜与关于弹窗关闭",
           "## V8.1 更新" in readme and "字体" in readme and "加粗" in readme
           and "倾斜" in readme and "逐字" in readme and "任意位置" in readme)
-    check("README 下载版本同步 8.1.0 并列出新测试",
-          "PDFModify-8.1.0-win64.zip" in readme and "PDFModify_V8.1.0" in readme
+    check("README 下载版本同步 8.1.1 并列出新测试",
+          "PDFModify-8.1.1-win64.zip" in readme and "PDFModify_V8.1.1" in readme
           and "verify_v8_1_annot_font.py" in readme)
     check("build.py 使用说明写入标注字体/B/I 与关于弹窗",
           "标注文字样式" in build_src and "加粗" in build_src and "倾斜" in build_src

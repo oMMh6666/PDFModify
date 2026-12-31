@@ -60,6 +60,7 @@ class Canvas(QGraphicsView):
     annotationEdited = Signal()          # 选中标注的颜色/粗细/旋转/文字/几何被修改（V5.3）
     signaturesChanged = Signal(int)      # 待应用的签名数量（V6.2）
     signatureCommitted = Signal(int)     # 某个文档已应用签名（doc_id，保存时自动加编辑密码）
+    annotRequested = Signal()            # 浏览模式右键菜单第一项「标注」（V8.1.1）
     pageDoubleClicked = Signal(str)    # 浏览模式下双击页面（uid）；含表单的文档由主窗口进入填写模式
 
     def __init__(self, model: Model, parent=None) -> None:
@@ -1492,6 +1493,15 @@ class Canvas(QGraphicsView):
         if uid and uid in self.items:
             layout = self._text_layout_for(self.items[uid].ref)
         menu = QMenu(self)
+        # V8.1.1：页面右键菜单第一项「标注」（单独一栏，下面分隔线与文字/签名操作分开）
+        act_annot = menu.addAction("标注")
+        if self.signature_count() > 0:
+            # 工具不穿插：还有未应用的签名时不许进入标注
+            act_annot.setEnabled(False)
+            act_annot.setToolTip("还有未应用的签名：请先点签名条上的「应用签名」或「清除签名」，再进入标注")
+        else:
+            act_annot.setToolTip("进入标注：矩形 / 椭圆 / 箭头 / 文本浮在页面之上，不改原 PDF 内容")
+        menu.addSeparator()
         act_copy = menu.addAction("复制")
         act_copy.setShortcut(QKeySequence.Copy)
         act_copy.setEnabled(has_sel)
@@ -1535,7 +1545,8 @@ class Canvas(QGraphicsView):
                 sig_items.append((sub, path))
             act_sig.setMenu(sig_menu)
             act_sig.setToolTip(f"选择要置入的签名（共 {len(sig_paths)} 张）")
-        actions = {"copy": act_copy, "edit": act_edit, "all": act_all, "clear": act_clear,
+        actions = {"annot": act_annot,
+                   "copy": act_copy, "edit": act_edit, "all": act_all, "clear": act_clear,
                    "signature": act_sig, "signature_menu": sig_menu,
                    "signature_items": sig_items, "uid": uid}
         return menu, actions
@@ -1544,7 +1555,9 @@ class Canvas(QGraphicsView):
         """执行浏览模式右键菜单的选择（拆出来便于自检子菜单动作）。"""
         if chosen is None:
             return
-        if chosen is actions.get("copy"):
+        if chosen is actions.get("annot"):
+            self.annotRequested.emit()
+        elif chosen is actions.get("copy"):
             self.copy_selected_text()
         elif chosen is actions.get("edit"):
             self.begin_text_edit()

@@ -661,7 +661,7 @@ def main() -> None:
     # ================================================================== #
     print("\n[8. 版本号与程序描述同步]")
     # ================================================================== #
-    check("版本号升至 8.1.0", __version__ == "8.1.0", __version__)
+    check("版本号升至 8.1.1", __version__ == "8.1.1", __version__)
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
     build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
     mw_src = open(os.path.join(ROOT, "src", "pdfmodify", "mainwindow.py"), encoding="utf-8").read()
@@ -670,7 +670,7 @@ def main() -> None:
     check("README 写明 V8 文本块在位编辑（标题 / 功能 / 更新 / 右键编辑 / 快捷键）",
           "文本块在位编辑" in readme and "## V8 更新" in readme
           and "右键" in readme and "Ctrl+Enter" in readme
-          and "PDFModify-8.1.0-win64.zip" in readme and "PDFModify_V8.1.0" in readme)
+          and "PDFModify-8.1.1-win64.zip" in readme and "PDFModify_V8.1.1" in readme)
     check("build.py 使用说明同步写加入文本块在位编辑",
           "文本块在位编辑" in build_src and "V8" in build_src and "右键" in build_src)
     check("关于对话框简介写加入文本块在位编辑",

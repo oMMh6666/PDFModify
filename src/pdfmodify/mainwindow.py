@@ -199,6 +199,7 @@ class MainWindow(QMainWindow):
         self.canvas.signaturesChanged.connect(self._on_signatures_changed)
         self.canvas.signatureCommitted.connect(self._on_signature_committed)
         self.canvas.pageDoubleClicked.connect(self._on_page_double_clicked)
+        self.canvas.annotRequested.connect(self._enter_annot_from_context)
         self.model.structureChanged.connect(self._on_edit)
         self.model.contentChanged.connect(lambda *_: self._on_edit())
         self.model.contentBatchChanged.connect(lambda *_: self._on_edit())
@@ -2167,6 +2168,15 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # 标注（V5.2）
     # ------------------------------------------------------------------ #
+    def _enter_annot_from_context(self) -> None:
+        """浏览模式右键菜单第一项「标注」：按工具栏同一入口进入标注模式。"""
+        if self.canvas.mode == "annot":
+            return
+        if not self.act_annot.isEnabled():
+            self._flash(self.act_annot.toolTip())
+            return
+        self.act_annot.trigger()
+
     def _set_annot_mode(self, enabled: bool) -> None:
         if enabled and not self.model.pages:
             self._refresh_actions()
